@@ -15,24 +15,28 @@ templates for common application deployments.
 
 ## Components
 
-- **keel**: A simple, robust, background service that automatically updates
-  Kubernetes workloads. It is namespace-scoped; deploy it into the namespace
-  whose workloads it should manage.
-- **opensearch**: OpenSearch cluster and an application read/write role
-  (`app-readwrite` on `app-*` indices) as OpenSearch Operator custom resources.
-  Requires the operator and its CRDs; the cluster is incomplete on its own, so
-  overlays must supply the image, node pools, and environment-specific secret
-  and service names, and should rename the role and its index pattern.
-  The optional `opensearch/auditlog-retention` add-on deletes security audit
-  log indices after 3 days.
-- **redis**: Redis primary/replica StatefulSets with Sentinel. This is not
-  Redis Cluster mode. The ClusterIP Redis service targets the initial primary
-  pod and does not follow a Sentinel failover; use a Sentinel-aware client when
-  clients must discover the current primary.
-- **reloader**: Reloader controller that automatically triggers rolling updates
-  on Deployments, StatefulSets, DaemonSets, and CronJobs when referenced
-  ConfigMaps or Secrets are updated. Its Role and namespace setting scope it to
-  the namespace where it is deployed.
+- **keel** ([changelog](components/keel/CHANGELOG.md)): A simple, robust,
+  background service that automatically updates Kubernetes workloads. It is
+  namespace-scoped; deploy it into the namespace whose workloads it should
+  manage.
+- **opensearch** ([changelog](components/opensearch/CHANGELOG.md)): OpenSearch
+  cluster and an application read/write role (`app-readwrite` on `app-*`
+  indices) as OpenSearch Operator custom resources. Requires the operator and
+  its CRDs; the cluster is incomplete on its own, so overlays must supply the
+  image, node pools, and environment-specific secret and service names, and
+  should rename the role and its index pattern. The optional
+  `opensearch/auditlog-retention` add-on deletes security audit log indices
+  after 3 days.
+- **redis** ([changelog](components/redis/CHANGELOG.md)): Redis primary/replica
+  StatefulSets with Sentinel. This is not Redis Cluster mode. The ClusterIP
+  Redis service targets the initial primary pod and does not follow a Sentinel
+  failover; use a Sentinel-aware client when clients must discover the current
+  primary.
+- **reloader** ([changelog](components/reloader/CHANGELOG.md)): Reloader
+  controller that automatically triggers rolling updates on Deployments,
+  StatefulSets, DaemonSets, and CronJobs when referenced ConfigMaps or Secrets
+  are updated. Its Role and namespace setting scope it to the namespace where it
+  is deployed.
 
 ## Versioning
 
@@ -59,18 +63,26 @@ To release a new version of a component or to publish an update to its manifests
 1. **Make changes:** Update the manifests within the specific component
    directory (e.g., `components/redis/`). For product upgrades, update the
    image tag and version labels in the component's Kustomization as well.
-2. **Commit:** Commit and push your changes to the main branch.
-3. **Tag the release:** Create a new git tag following the versioning convention.
+2. **Update the component changelog:** In `components/<component>/CHANGELOG.md`,
+   move entries from `## [Unreleased]` under a new heading matching the exact
+   release tag and date (e.g., `## [redis-8.12.0.001] - YYYY-MM-DD`), include an
+   `### Upgrade Notes` section whenever overlays need changes, and update the
+   compare links at the bottom of the file.
+3. **Commit:** Commit and push your changes to the main branch.
+4. **Tag the release:** Create an annotated git tag following the versioning
+   convention, with a summary of the release in the tag message.
    - *Product upgrade:* If upgrading the base product (e.g., from Redis 8.10.3 to
      8.12.0), use the new product version and reset the manifest version to `000`
      (e.g., `redis-8.12.0.000`).
    - *Manifest update:* If fixing or updating the manifests for an existing
      product version, increment the manifest version (e.g., from
      `redis-8.12.0.000` to `redis-8.12.0.001`).
-4. **Push the tag:** Push the new tag to the remote repository:
+5. **Push the tag:** Push the new tag to the remote repository. The GitHub
+   Actions release workflow will automatically publish a GitHub Release using
+   the matching section from `components/<component>/CHANGELOG.md`:
    ```bash
-   git tag redis-8.12.0.000
-   git push origin redis-8.12.0.000
+   git tag -a redis-8.12.0.001 -m "Release redis-8.12.0.001" -m "Short summary of changes"
+   git push origin redis-8.12.0.001
    ```
 
 ## Examples

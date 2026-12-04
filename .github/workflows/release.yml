@@ -1,0 +1,73 @@
+name: Publish Component Release
+
+on:
+  push:
+    tags:
+      - '*-[0-9]*.[0-9]*.[0-9]*.[0-9]*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Extract release notes from component changelog
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          tag = os.environ["TAG"]
+          match = re.match(r"^([a-z0-9-]+)-(\d+\.\d+\.\d+\.\d+)$", tag)
+          if not match:
+              print(f"::error::Tag '{tag}' does not match <component>-<major>.<minor>.<patch>.<manifest>")
+              sys.exit(1)
+
+          component = match.group(1)
+          changelog_path = pathlib.Path("components") / component / "CHANGELOG.md"
+          notes = ""
+
+          if changelog_path.is_file():
+              text = changelog_path.read_text(encoding="utf-8")
+              pattern = re.compile(
+                  rf"^## \[{re.escape(tag)}\](?: - [^\n]*)?\n(.*?)(?=^## \[|^\[[^\]]+\]:\s|\Z)",
+                  re.MULTILINE | re.DOTALL,
+              )
+              section = pattern.search(text)
+              if section:
+                  notes = section.group(1).strip()
+
+          if not notes:
+              print(f"::warning::No section found for '{tag}' in {changelog_path}; falling back to tag annotation.")
+              notes = subprocess.check_output(
+                  ["git", "for-each-ref", "--format=%(contents)", f"refs/tags/{tag}"],
+                  text=True,
+              ).strip()
+
+          if not notes:
+              notes = f"Release `{tag}`."
+
+          pathlib.Path("release_notes.md").write_text(notes + "\n", encoding="utf-8")
+          PY
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "$TAG" --notes-file release_notes.md
+          else
+            gh release create "$TAG" --title "$TAG" --notes-file release_notes.md
+          fi

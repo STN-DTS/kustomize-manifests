@@ -1,0 +1,87 @@
+# Changelog — Redis
+
+All notable changes to the `redis` Kustomize component are documented in this file.
+
+Releases follow the repository tagging convention:
+`redis-<product-version>.<manifest-version>`.
+
+## [Unreleased]
+
+## [redis-8.12.0.001] - 2026-12-04
+
+### Upgrade Notes
+- `min-replicas-to-write 1` is now enabled in the base `redis.conf`. Overlays
+  running a single Redis instance (0 replicas) must override
+  `min-replicas-to-write 0` in `redis-custom.conf` or writes will fail with
+  `NOREPLICAS`.
+
+### Fixed
+- Enabled split-brain protection (`min-replicas-to-write 1`,
+  `min-replicas-max-lag 10`) in `redis.conf`.
+- Updated `init-sentinel` to discover the active primary via peer Sentinels and
+  Redis peer probing before falling back to static `sentinel-custom.conf`.
+- Guarded `init-redis` so `redis-0` exits and retries instead of bootstrapping
+  as primary when Sentinel is unreachable and a peer replica already follows
+  another primary.
+
+## [redis-8.12.0.000] - 2026-11-25
+
+### Upgrade Notes
+- Redis authentication now uses a generated `aclfile` (SHA-256 hashed default
+  user with optional workload ACL directory merge) and writes `masterauth` on
+  every pod.
+- Base StatefulSets now use `Parallel` pod management, `PodDisruptionBudgets`,
+  `1Gi` PVC / `768Mi` memory defaults, Pod Security `restricted` hardening, and
+  scoped `podAntiAffinity`. Review existing overlay patches for conflicts.
+- Overlays using `nameSuffix` must patch the Redis Service's
+  `statefulset.kubernetes.io/pod-name` selector to match the suffixed pod name.
+
+### Changed
+- Upgraded Redis image (`docker.io/library/redis`) and `app.kubernetes.io/version`
+  label from `8.10.3-trixie` to `8.12.0-trixie`.
+- Rendered flat `redis.conf` and `sentinel.conf` files (no `include` directives)
+  so `CONFIG REWRITE` survives in-place container restarts without duplicate
+  master/user errors or stale `replicaof` reversions.
+- Switched Redis authentication to a generated `aclfile` and wrote `masterauth`
+  on every pod with safe escaping.
+- Announced stable pod FQDNs, enabled `publishNotReadyAddresses` on headless
+  services, and hardened `init-redis` primary discovery with Sentinel response
+  validation and peer probing.
+- Added base `PodDisruptionBudgets`, `Parallel` pod management, diskless sync,
+  `1Gi` PVC / `768Mi` memory defaults, Pod Security `restricted` hardening, and
+  scoped `podAntiAffinity`.
+
+### Fixed
+- Fixed readiness, startup, and liveness probes to verify `PONG`/`LOADING`
+  output and removed unauthenticated `preStop` save.
+- Added support for optional Sentinel authentication via `secretKeyRef`.
+
+## [redis-8.10.3.000] - 2026-11-11
+
+### Changed
+- Upgraded Redis image (`docker.io/library/redis`) and `app.kubernetes.io/version`
+  label from `8.2.5-bookworm` to `8.10.3-trixie`.
+
+### Fixed
+- Clarified the static pod selector in `redis-service.yaml` and aligned the
+  `examples/redis/overlays/dev` overlay and documentation.
+
+## [redis-8.2.5.000] - 2026-04-20
+
+### Changed
+- Upgraded Redis image (`docker.io/library/redis`) and `app.kubernetes.io/version`
+  label from `7.4.7-bookworm` to `8.2.5-bookworm`.
+
+## [redis-7.4.7.000] - 2025-11-21
+
+### Added
+- Initial Redis `7.4.7` primary/replica StatefulSet + Sentinel Kustomize
+  component (`components/redis/`) and development overlay
+  (`examples/redis/overlays/dev/`).
+
+[Unreleased]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.0.001...HEAD
+[redis-8.12.0.001]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.0.000...redis-8.12.0.001
+[redis-8.12.0.000]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.10.3.000...redis-8.12.0.000
+[redis-8.10.3.000]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.2.5.000...redis-8.10.3.000
+[redis-8.2.5.000]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-7.4.7.000...redis-8.2.5.000
+[redis-7.4.7.000]: https://github.com/STN-DTS/kustomize-manifests/releases/tag/redis-7.4.7.000
