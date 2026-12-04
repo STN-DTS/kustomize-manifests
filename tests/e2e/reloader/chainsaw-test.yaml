@@ -1,0 +1,118 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: reloader
+spec:
+  timeouts:
+    apply: 30s
+    assert: 180s
+    exec: 60s
+  steps:
+    - name: deploy-reloader
+      try:
+        - script:
+            content: kubectl apply --kustomize ../../../components/reloader -n "$NAMESPACE"
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: reloader
+              status:
+                availableReplicas: 1
+                readyReplicas: 1
+      catch:
+        - describe:
+            apiVersion: apps/v1
+            kind: Deployment
+            name: reloader
+        - podLogs:
+            selector: app=reloader
+        - events: {}
+
+    - name: deploy-watched-workload
+      try:
+        - apply:
+            resource:
+              apiVersion: v1
+              kind: ConfigMap
+              metadata:
+                name: test-app-config
+              data:
+                APP_MESSAGE: initial
+        - apply:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: test-app
+                annotations:
+                  reloader.stakater.com/auto: "true"
+              spec:
+                replicas: 1
+                selector:
+                  matchLabels:
+                    app: test-app
+                template:
+                  metadata:
+                    labels:
+                      app: test-app
+                  spec:
+                    containers:
+                      - name: pause
+                        image: registry.k8s.io/pause:3.10
+                        envFrom:
+                          - configMapRef:
+                              name: test-app-config
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: test-app
+              status:
+                availableReplicas: 1
+                readyReplicas: 1
+      catch:
+        - describe:
+            apiVersion: apps/v1
+            kind: Deployment
+            name: test-app
+        - events: {}
+
+    - name: verify-configmap-update-triggers-rollout
+      try:
+        - apply:
+            resource:
+              apiVersion: v1
+              kind: ConfigMap
+              metadata:
+                name: test-app-config
+              data:
+                APP_MESSAGE: updated
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: test-app
+              (status.observedGeneration == metadata.generation): true
+              spec:
+                template:
+                  spec:
+                    containers:
+                      - name: pause
+                        (env[?name == 'STAKATER_TEST_APP_CONFIG_CONFIGMAP'] | length(@) == `1`): true
+              status:
+                replicas: 1
+                updatedReplicas: 1
+                availableReplicas: 1
+                readyReplicas: 1
+      catch:
+        - describe:
+            apiVersion: apps/v1
+            kind: Deployment
+            name: test-app
+        - podLogs:
+            selector: app=reloader
+        - events: {}

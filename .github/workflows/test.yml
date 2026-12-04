@@ -1,0 +1,191 @@
+name: Test Manifests
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  detect-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      redis: ${{ steps.matrix.outputs.redis }}
+      e2e_components: ${{ steps.matrix.outputs.e2e_components }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute affected component matrix
+        id: matrix
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          run_all = os.environ["EVENT_NAME"] != "pull_request"
+          all_components = ["reloader", "keel", "redis", "opensearch"]
+
+          if run_all:
+              selected = all_components
+          else:
+              base_sha = os.environ["BASE_SHA"]
+              out = subprocess.check_output(
+                  ["git", "diff", "--name-only", f"{base_sha}...HEAD"],
+                  text=True,
+              )
+              changed = [line.strip() for line in out.splitlines() if line.strip()]
+
+              prefixes = {
+                  "reloader": (
+                      "components/reloader/",
+                      "tests/reloader/",
+                      "tests/e2e/reloader/",
+                  ),
+                  "keel": (
+                      "components/keel/",
+                      "tests/keel/",
+                      "tests/e2e/keel/",
+                  ),
+                  "redis": (
+                      "components/redis/",
+                      "examples/redis/",
+                      "tests/redis/",
+                      "tests/e2e/redis/",
+                  ),
+                  "opensearch": (
+                      "components/opensearch/",
+                      "tests/opensearch/",
+                      "tests/e2e/opensearch/",
+                  ),
+              }
+
+              if ".github/workflows/test.yml" in changed:
+                  selected = all_components
+              else:
+                  selected = [
+                      comp
+                      for comp in all_components
+                      if any(path.startswith(prefixes[comp]) for path in changed)
+                  ]
+
+          print("Selected components:", selected)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"e2e_components={json.dumps(selected)}\n")
+              fh.write(f"redis={'true' if 'redis' in selected else 'false'}\n")
+          PY
+
+  static:
+    name: Static Manifest & Schema Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PyYAML
+        run: pip install pyyaml
+
+      - name: Install kubeconform
+        run: |
+          curl -fsSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz \
+            | tar -xz -C /usr/local/bin kubeconform
+
+      - name: Validate built-in Kubernetes schemas with kubeconform
+        run: |
+          set -euo pipefail
+          for dir in components/reloader components/keel components/redis examples/redis/overlays/dev; do
+            echo "::group::kubeconform $dir"
+            kubectl kustomize "$dir" | kubeconform -strict -summary
+            echo "::endgroup::"
+          done
+          for dir in components/opensearch components/opensearch/auditlog-retention tests/e2e/opensearch/overlay; do
+            echo "::group::kubeconform $dir"
+            kubectl kustomize "$dir" | kubeconform -strict -ignore-missing-schemas -summary
+            echo "::endgroup::"
+          done
+
+      - name: Run static manifest unit tests
+        run: |
+          python3 -m unittest \
+            tests/reloader/test_manifests.py \
+            tests/keel/test_manifests.py \
+            tests/redis/test_manifests.py \
+            tests/opensearch/test_manifests.py \
+            -v
+
+  redis-container-integration:
+    name: Redis Container Integration Tests
+    needs: [detect-changes, static]
+    if: needs.detect-changes.outputs.redis == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PyYAML
+        run: pip install pyyaml
+
+      - name: Run Redis container integration tests
+        env:
+          CONTAINER_RUNTIME: docker
+        run: python3 -m unittest tests/redis/test_integration.py -v
+
+  e2e:
+    name: E2E (${{ matrix.component }})
+    needs: [detect-changes, static]
+    if: needs.detect-changes.outputs.e2e_components != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        component: ${{ fromJson(needs.detect-changes.outputs.e2e_components) }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install kind and Chainsaw
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/kind" \
+            https://kind.sigs.k8s.io/dl/v0.27.0/kind-linux-amd64
+          chmod +x "$HOME/.local/bin/kind"
+          curl -fsSL https://github.com/kyverno/chainsaw/releases/download/v0.2.12/chainsaw_linux_amd64.tar.gz \
+            | tar -xz -C "$HOME/.local/bin" chainsaw
+          chmod +x "$HOME/.local/bin/chainsaw"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Create kind cluster
+        run: kind create cluster --name "manifest-tests-${{ matrix.component }}" --wait 120s
+
+      - name: Install OpenSearch Operator
+        if: matrix.component == 'opensearch'
+        run: |
+          helm repo add opensearch-operator https://opensearch-project.github.io/opensearch-k8s-operator/
+          helm repo update opensearch-operator
+          helm upgrade --install opensearch-operator opensearch-operator/opensearch-operator \
+            --namespace opensearch-operator-system \
+            --create-namespace \
+            --set webhook.enabled=false \
+            --set legacyAPI.enabled=false \
+            --wait \
+            --timeout 180s
+
+      - name: Run Chainsaw e2e tests
+        run: chainsaw test --test-dir "tests/e2e/${{ matrix.component }}"

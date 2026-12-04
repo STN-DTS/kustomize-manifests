@@ -1,0 +1,34 @@
+apiVersion: opensearch.org/v1
+kind: OpenSearchCluster
+metadata:
+  name: opensearch
+spec:
+  general:
+    image: opensearchproject/opensearch:3.7.0
+    imagePullPolicy: IfNotPresent
+    serviceName: opensearch-test
+  security:
+    config:
+      adminCredentialsSecret:
+        name: opensearch-admin-credentials-test
+      securityConfigSecret:
+        name: opensearch-security-config-test
+  nodePools:
+    - component: nodes
+      replicas: 1
+      jvm: -Xmx512m -Xms512m
+      roles:
+        - cluster_manager
+        - data
+        - ingest
+      env:
+        - name: DISABLE_INSTALL_DEMO_CONFIG
+          value: "true"
+      persistence:
+        emptyDir: {}
+      resources:
+        requests:
+          cpu: 250m
+          memory: 768Mi
+        limits:
+          memory: 1536Mi

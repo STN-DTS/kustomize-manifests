@@ -1,0 +1,7 @@
+apiVersion: opensearch.org/v1
+kind: OpenSearchISMPolicy
+metadata:
+  name: security-auditlog-retention
+spec:
+  opensearchCluster:
+    name: opensearch-test
