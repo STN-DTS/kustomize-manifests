@@ -96,6 +96,7 @@ spec:
               kind: Deployment
               metadata:
                 name: test-app
+              (status.observedGeneration == metadata.generation): true
               spec:
                 template:
                   spec:
@@ -103,6 +104,8 @@ spec:
                       - name: pause
                         (env[?name == 'STAKATER_TEST_APP_CONFIG_CONFIGMAP'] | length(@) == `1`): true
               status:
+                replicas: 1
+                updatedReplicas: 1
                 availableReplicas: 1
                 readyReplicas: 1
       catch:
