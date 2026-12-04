@@ -162,12 +162,14 @@ jobs:
       - name: Install kind and Chainsaw
         run: |
           set -euo pipefail
-          curl -fsSL -o /usr/local/bin/kind \
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/kind" \
             https://kind.sigs.k8s.io/dl/v0.27.0/kind-linux-amd64
-          chmod +x /usr/local/bin/kind
+          chmod +x "$HOME/.local/bin/kind"
           curl -fsSL https://github.com/kyverno/chainsaw/releases/download/v0.2.12/chainsaw_linux_amd64.tar.gz \
-            | tar -xz -C /usr/local/bin chainsaw
-          chmod +x /usr/local/bin/chainsaw
+            | tar -xz -C "$HOME/.local/bin" chainsaw
+          chmod +x "$HOME/.local/bin/chainsaw"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Create kind cluster
         run: kind create cluster --name "manifest-tests-${{ matrix.component }}" --wait 120s
