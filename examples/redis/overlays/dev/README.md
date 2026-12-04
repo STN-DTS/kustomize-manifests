@@ -241,6 +241,11 @@ spec:
   replicas: 5
 ```
 
+The base `redis.conf` enables split-brain write protection
+(`min-replicas-to-write 1`, `min-replicas-max-lag 10`), which requires at least
+one connected replica before accepting writes. If an overlay reduces Redis to a
+single replica, override `min-replicas-to-write 0` in `redis-custom-patch.yaml`.
+
 Edit `sentinel-patch.yaml` to change the Sentinel count. Keep the monitor quorum
 in `sentinel-custom-patch.yaml` consistent with the number of Sentinels; for
 example, use quorum 2 with 3 Sentinels. A single Sentinel with quorum 1 can

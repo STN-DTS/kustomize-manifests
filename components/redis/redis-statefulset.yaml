@@ -193,6 +193,8 @@ spec:
               if [ "$sentinel_answered" = false ]; then
                 echo "Sentinel unreachable or returned no valid primary. Probing Redis peers..."
                 peer_master=""
+                peer_points_elsewhere=false
+                peer_reported_master=""
                 peer_count="${REDIS_PEER_SCAN_COUNT:-3}"
                 for (( idx=0; idx<peer_count; idx++ )); do
                   [ "$idx" = "$ordinal" ] && continue
@@ -202,12 +204,22 @@ spec:
                     peer_master="$peer_fqdn"
                     echo "Discovered active primary via peer probe: $peer_master"
                     break
+                  elif printf '%s\n' "$peer_info" | grep -q '^role:slave'; then
+                    peer_mhost=$(printf '%s\n' "$peer_info" | sed -n 's/^master_host://p' | tr -d '\r' | head -n 1)
+                    if [ -n "$peer_mhost" ] && [ "$peer_mhost" != "$pod_fqdn" ] && [ "$peer_mhost" != "$pod_short" ] && [ "$peer_mhost" != "$POD_IP" ]; then
+                      peer_points_elsewhere=true
+                      peer_reported_master="$peer_mhost"
+                    fi
                   fi
                 done
 
                 if [ -n "$peer_master" ]; then
                   master_host="$peer_master"
                 elif [ "$ordinal" = "0" ]; then
+                  if [ "$peer_points_elsewhere" = true ]; then
+                    echo "Refusing to bootstrap ${POD_NAME} as PRIMARY: Sentinel is unreachable and peer is replicating from ${peer_reported_master}. Exiting to retry." >&2
+                    exit 1
+                  fi
                   master_host=""
                 else
                   master_host="$static_master"

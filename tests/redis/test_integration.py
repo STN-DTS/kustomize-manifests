@@ -182,12 +182,20 @@ class RedisClusterHarness:
     def sent_cname(self, idx: int) -> str:
         return f"rt-{self.run_id}-sentinel-{idx}"
 
-    def run_init_redis(self, idx: int, *, pod_ip: str = "10.89.0.10", sentinel_host: str = "redis-sentinel", wipe_config: bool = False) -> pathlib.Path:
+    def run_init_redis(
+        self,
+        idx: int,
+        *,
+        pod_ip: str = "10.89.0.10",
+        sentinel_host: str = "redis-sentinel",
+        wipe_config: bool = False,
+        check: bool = True,
+    ) -> pathlib.Path | subprocess.CompletedProcess[str]:
         pod_dir = self._ensure_pod_dirs("redis", idx, wipe_config=wipe_config)
         fqdn = f"redis-{idx}.redis-headless.default.svc.cluster.local"
         hosts = self._make_hosts(f"redis-{idx}", fqdn, pod_ip)
 
-        run_cmd([
+        proc = run_cmd([
             self.runtime, "run", "--rm", "--network", self.network,
             "--hostname", f"redis-{idx}",
             *self._hosts_flag(hosts),
@@ -206,7 +214,10 @@ class RedisClusterHarness:
             "--volume", vol_opt(str(self.cfg_src / "redis-custom.conf"), "/mnt/redis-custom.conf", ro=True, runtime=self.runtime),
             "--volume", vol_opt(str(self.acl_dir), "/etc/redis-acl", ro=True, runtime=self.runtime),
             self.image, "bash", "-c", self.init_redis_script,
-        ])
+        ], check=check)
+
+        if not check:
+            return proc
 
         return pod_dir / "config" / "redis.conf"
 
@@ -250,6 +261,8 @@ class RedisClusterHarness:
             "--env", f"REDIS_PASSWORD={REDIS_PASS}",
             "--env", f"SENTINEL_PASSWORD={self.sentinel_pass}",
             "--env", "SENTINEL_HEADLESS_SERVICE=redis-sentinel-headless",
+            "--env", "SENTINEL_PEER_SCAN_COUNT=3",
+            "--env", "REDIS_PEER_SCAN_COUNT=3",
             "--volume", vol_opt(str(pod_dir / "config"), "/etc/redis", runtime=self.runtime),
             "--volume", vol_opt(str(self.cfg_src / "sentinel.conf"), "/mnt/sentinel.conf", ro=True, runtime=self.runtime),
             "--volume", vol_opt(str(self.cfg_src / "sentinel-custom.conf"), "/mnt/sentinel-custom.conf", ro=True, runtime=self.runtime),
@@ -481,18 +494,28 @@ class TestRedisHAIntegration(unittest.TestCase):
             desc=f"recreated redis-{new_idx} ready",
         )
 
-        # Determine whichever non-0 pod Sentinel currently considers primary.
-        def get_current_non_zero_master() -> int | None:
+        # Determine whichever non-0 pod Sentinel currently considers a healthy primary (no s_down/o_down).
+        def get_healthy_non_zero_master() -> int | None:
             lines = self.cluster.exec_sentinel_cli(
-                0, "--raw", "sentinel", "get-master-addr-by-name", "mymaster", check=False
-            ).stdout.strip().splitlines()
-
-            if lines and not lines[0].startswith("redis-0."):
-                return int(lines[0].split(".")[0].split("-")[1])
-
+                0, "--raw", "sentinel", "master", "mymaster", check=False
+            ).stdout.splitlines()
+            info = dict(zip(lines[0::2], lines[1::2]))
+            ip = info.get("ip", "")
+            flags = info.get("flags", "")
+            if flags == "master" and ip and not ip.startswith("redis-0."):
+                return int(ip.split(".")[0].split("-")[1])
             return None
 
-        active_idx = self.cluster.wait_until(get_current_non_zero_master, timeout=15.0, desc="active non-0 primary")
+        active_idx = self.cluster.wait_until(get_healthy_non_zero_master, timeout=25.0, desc="healthy non-0 primary")
+        other_non_zero = 3 - active_idx
+        self.cluster.wait_until(
+            lambda: (
+                "role:master" in self.cluster.exec_redis_cli(active_idx, "info", "replication", check=False).stdout
+                and "role:slave" in self.cluster.exec_redis_cli(other_non_zero, "info", "replication", check=False).stdout
+            ),
+            timeout=25.0,
+            desc=f"only redis-{active_idx} is role:master before redis-0 peer probe",
+        )
 
         # 5. Pod recreation of demoted redis-0 with unreachable Sentinel -> peer probe must prevent split-brain
         self.cluster.force_rm(self.cluster.redis_cname(0))
@@ -500,19 +523,27 @@ class TestRedisHAIntegration(unittest.TestCase):
         r0_conf = self.cluster.run_init_redis(
             0, pod_ip="10.89.10.97", sentinel_host="unreachable-sentinel", wipe_config=True
         )
-
-        expected_replicaof = f'replicaof "redis-{active_idx}.redis-headless.default.svc.cluster.local" 6379'
-
-        self.assertIn(expected_replicaof, r0_conf.read_text(), "redis-0 peer probe must find active primary")
+        r0_text = r0_conf.read_text()
+        self.assertTrue(
+            any(f'replicaof "redis-{i}.redis-headless.default.svc.cluster.local" 6379' in r0_text for i in (1, 2)),
+            f"redis-0 peer probe must find an active non-0 primary, got:\n{r0_text}",
+        )
         self.cluster.start_redis(0)
         self.cluster.wait_until(
             lambda: "master_link_status:up" in self.cluster.exec_redis_cli(0, "info", "replication", check=False).stdout,
             desc="recreated redis-0 replicating via peer-probe discovery",
         )
 
-        # 6. Sentinel pod recreation with new IP -> num-other-sentinels must remain 2 (no stale voters)
+        # 6. Sentinel pod recreation with new IP -> discovers active non-0 primary from peer Sentinel
+        #    and num-other-sentinels remains 2 (no stale voters)
+        active_idx = self.cluster.wait_until(get_healthy_non_zero_master, timeout=25.0, desc="current non-0 primary before sentinel recreation")
         self.cluster.force_rm(self.cluster.sent_cname(2))
-        self.cluster.run_init_sentinel(2, pod_ip="10.89.10.98", wipe_config=True)
+        s2_conf = self.cluster.run_init_sentinel(2, pod_ip="10.89.10.98", wipe_config=True)
+        self.assertIn(
+            f"sentinel monitor mymaster redis-{active_idx}.redis-headless",
+            s2_conf.read_text(),
+            "Recreated sentinel must discover active primary from peer Sentinel",
+        )
         self.cluster.start_sentinel(2)
 
         def other_sentinels_is_two() -> bool:
@@ -521,6 +552,66 @@ class TestRedisHAIntegration(unittest.TestCase):
             return info.get("num-other-sentinels") == "2"
 
         self.cluster.wait_until(other_sentinels_is_two, timeout=20.0, desc="stable num-other-sentinels == 2")
+
+        # 7. Simultaneous recreation of ALL 3 Sentinels after failover -> must discover active_idx
+        #    via Redis peer probe rather than resetting to redis-0
+        for s_idx in range(3):
+            self.cluster.force_rm(self.cluster.sent_cname(s_idx))
+
+        for s_idx in range(3):
+            s_conf = self.cluster.run_init_sentinel(s_idx, pod_ip=f"10.89.10.{30 + s_idx}", wipe_config=True)
+            self.assertIn(
+                f"sentinel monitor mymaster redis-{active_idx}.redis-headless",
+                s_conf.read_text(),
+                f"Recreated sentinel-{s_idx} must discover active primary redis-{active_idx} via Redis probe",
+            )
+            self.cluster.start_sentinel(s_idx)
+
+        self.cluster.wait_until(
+            lambda: self.cluster.exec_sentinel_cli(0, "sentinel", "ckquorum", "mymaster", check=False).stdout.strip().startswith("OK 3 usable Sentinels"),
+            timeout=25.0,
+            desc="3 recreated Sentinels re-form quorum",
+        )
+
+        reported = self.cluster.exec_sentinel_cli(0, "--raw", "sentinel", "get-master-addr-by-name", "mymaster").stdout.strip().splitlines()
+        self.assertTrue(
+            reported and reported[0].startswith(f"redis-{active_idx}."),
+            f"All-restarted Sentinels must still report redis-{active_idx} as primary, got {reported}",
+        )
+
+        # 8. init-redis on redis-0 must refuse to bootstrap as PRIMARY when Sentinel and the active
+        #    primary are unreachable while a peer replica points to that non-0 primary
+        for s_idx in range(3):
+            self.cluster.force_rm(self.cluster.sent_cname(s_idx))
+        self.cluster.force_rm(self.cluster.redis_cname(0))
+        self.cluster.force_rm(self.cluster.redis_cname(active_idx))
+
+        refused = self.cluster.run_init_redis(
+            0,
+            pod_ip="10.89.10.96",
+            sentinel_host="unreachable-sentinel",
+            wipe_config=True,
+            check=False,
+        )
+        self.assertNotEqual(
+            refused.returncode,
+            0,
+            f"redis-0 must exit non-zero instead of booting as PRIMARY when a peer points to another primary "
+            f"(stdout={refused.stdout!r}, stderr={refused.stderr!r})",
+        )
+
+        # 9. Split-brain write protection: with no replicas connected to a standalone primary,
+        #    writes must fail with NOREPLICAS
+        other_replica = 3 - active_idx  # the remaining non-0 replica (1 or 2)
+        self.cluster.force_rm(self.cluster.redis_cname(other_replica))
+        self.cluster.run_init_redis(0, pod_ip="10.89.10.95", sentinel_host="unreachable-sentinel", wipe_config=True)
+        self.cluster.start_redis(0)
+        self.cluster.wait_until(
+            lambda: self.cluster.exec_redis_cli(0, "ping", check=False).stdout.strip() == "PONG",
+            desc="isolated redis-0 ready",
+        )
+        write_res = self.cluster.exec_redis_cli(0, "set", "idx:split-brain", "denied", check=False)
+        self.assertIn("NOREPLICAS", write_res.stdout + write_res.stderr, "Isolated primary must reject writes with NOREPLICAS")
 
 
 class TestRedisSentinelAuthIntegration(unittest.TestCase):

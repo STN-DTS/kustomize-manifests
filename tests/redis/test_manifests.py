@@ -170,6 +170,8 @@ class TestRedisBaseManifests(unittest.TestCase):
         self.assertNotRegex(redis_conf, r"(?m)^\s*include\s+", "redis.conf must not use include directives")
         self.assertRegex(redis_conf, r"(?m)^repl-diskless-sync\s+yes\b")
         self.assertRegex(redis_conf, r"(?m)^client-output-buffer-limit\s+replica\b")
+        self.assertRegex(redis_conf, r"(?m)^min-replicas-to-write\s+1\b")
+        self.assertRegex(redis_conf, r"(?m)^min-replicas-max-lag\s+10\b")
 
         sentinel_cm = find_configmap_by_prefix(self.docs, "sentinel-config-")
         sentinel_conf = sentinel_cm["data"]["sentinel.conf"]
@@ -213,6 +215,8 @@ class TestRedisBaseManifests(unittest.TestCase):
         init_sent_env = env_map(init_sent)
         self.assertNotIn("REDIS_HEADLESS_SERVICE", init_sent_env)
         self.assertIn("SENTINEL_HEADLESS_SERVICE", init_sent_env)
+        self.assertIn("SENTINEL_PEER_SCAN_COUNT", init_sent_env)
+        self.assertIn("REDIS_PEER_SCAN_COUNT", init_sent_env)
         self.assertTrue(init_sent_env["SENTINEL_PASSWORD"]["valueFrom"]["secretKeyRef"]["optional"])
 
         sent_main_env = env_map(sent_pod["containers"][0])

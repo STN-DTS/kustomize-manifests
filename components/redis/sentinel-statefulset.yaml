@@ -105,23 +105,98 @@ spec:
                 printf '%s' "$s"
               }
 
+              ordinal="${POD_NAME##*-}"
+              sent_sts="${POD_NAME%-${ordinal}}"
               detected_fqdn=$(hostname -f 2>/dev/null || true)
               if [[ "$detected_fqdn" == *.* ]]; then
                 sentinel_fqdn="$detected_fqdn"
               else
                 sentinel_fqdn="${POD_NAME}.${SENTINEL_HEADLESS_SERVICE}.${POD_NAMESPACE}.svc.cluster.local"
               fi
-              echo "Sentinel Pod: $POD_NAME"
+              sent_domain="${sentinel_fqdn#${POD_NAME}.}"
+              cluster_suffix="${sent_domain#*.}"
+              echo "Sentinel Pod: $POD_NAME (Ordinal: $ordinal)"
               echo "FQDN: $sentinel_fqdn (IP: $POD_IP)"
+
+              # Parse the configured monitor line so overlays' master name, quorum,
+              # and suffixed Redis headless service are preserved during discovery.
+              master_name="mymaster"
+              static_host=""
+              static_port="6379"
+              quorum=""
+              monitor_line=$(grep -E '^[[:space:]]*sentinel[[:space:]]+monitor[[:space:]]+' /mnt/sentinel-custom.conf | tail -n 1 || true)
+              if [ -n "$monitor_line" ]; then
+                read -r _ _ master_name static_host static_port quorum <<< "$monitor_line"
+              fi
+
+              # 1. Discover current primary from peer Sentinels before falling back to static config.
+              discovered_host=""
+              discovered_port="$static_port"
+              sent_peer_count="${SENTINEL_PEER_SCAN_COUNT:-3}"
+              if [[ "$ordinal" =~ ^[0-9]+$ ]]; then
+                for (( idx=0; idx<sent_peer_count; idx++ )); do
+                  [ "$idx" = "$ordinal" ] && continue
+                  peer_sent="${sent_sts}-${idx}.${sent_domain}"
+                  peer_info=""
+                  if [ -n "${SENTINEL_PASSWORD:-}" ]; then
+                    peer_info=$(REDISCLI_AUTH="$SENTINEL_PASSWORD" timeout 2s redis-cli -h "$peer_sent" -p 26379 --no-auth-warning --raw sentinel get-master-addr-by-name "$master_name" 2>/dev/null || true)
+                  else
+                    peer_info=$(timeout 2s redis-cli -h "$peer_sent" -p 26379 --no-auth-warning --raw sentinel get-master-addr-by-name "$master_name" 2>/dev/null || true)
+                  fi
+                  reported_host=$(printf '%s\n' "$peer_info" | sed -n '1p')
+                  reported_port=$(printf '%s\n' "$peer_info" | sed -n '2p')
+                  if [ -n "$reported_host" ] && [[ ! "$reported_host" =~ [[:space:]] ]] && [[ "$reported_port" =~ ^[0-9]+$ ]]; then
+                    discovered_host="$reported_host"
+                    discovered_port="$reported_port"
+                    echo "Discovered primary via peer Sentinel (${peer_sent}): ${discovered_host}:${discovered_port}"
+                    break
+                  fi
+                done
+              fi
+
+              # 2. If no peer Sentinel answered (e.g. full Sentinel restart), probe Redis pods directly.
+              if [ -z "$discovered_host" ] && [ -n "$static_host" ]; then
+                redis_pod="${static_host%%.*}"
+                redis_rest="${static_host#*.}"
+                if [[ "$redis_pod" =~ -[0-9]+$ ]] && [ "$redis_rest" != "$static_host" ]; then
+                  redis_sts="${redis_pod%-*}"
+                  if [[ "$redis_rest" == *.* ]]; then
+                    redis_domain="$redis_rest"
+                  else
+                    redis_domain="${redis_rest}.${cluster_suffix}"
+                  fi
+                  redis_peer_count="${REDIS_PEER_SCAN_COUNT:-3}"
+                  for (( idx=0; idx<redis_peer_count; idx++ )); do
+                    peer_redis="${redis_sts}-${idx}.${redis_domain}"
+                    peer_info=$(REDISCLI_AUTH="$REDIS_PASSWORD" timeout 2s redis-cli -h "$peer_redis" -p "$static_port" --no-auth-warning info replication 2>/dev/null || true)
+                    if printf '%s\n' "$peer_info" | grep -q '^role:master'; then
+                      discovered_host="$peer_redis"
+                      discovered_port="$static_port"
+                      echo "Discovered active primary via Redis peer probe: ${discovered_host}:${discovered_port}"
+                      break
+                    fi
+                  done
+                fi
+              fi
 
               escaped_redis_pass=$(escape_redis_str "$REDIS_PASSWORD")
 
               {
                 cat /mnt/sentinel.conf
                 printf '\n'
-                cat /mnt/sentinel-custom.conf
+                if [ -n "$discovered_host" ] && [ -n "$quorum" ]; then
+                  awk -v name="$master_name" -v host="$discovered_host" -v port="$discovered_port" -v quorum="$quorum" '
+                    /^[[:space:]]*sentinel[[:space:]]+monitor[[:space:]]+/ && $3 == name {
+                      print "sentinel monitor " name " " host " " port " " quorum
+                      next
+                    }
+                    { print }
+                  ' /mnt/sentinel-custom.conf
+                else
+                  cat /mnt/sentinel-custom.conf
+                fi
                 printf '\n# Generated by init-sentinel\n'
-                printf 'sentinel auth-pass mymaster "%s"\n' "$escaped_redis_pass"
+                printf 'sentinel auth-pass %s "%s"\n' "$master_name" "$escaped_redis_pass"
                 printf 'sentinel announce-ip "%s"\n' "$sentinel_fqdn"
                 printf 'sentinel announce-port 26379\n'
                 if [ -n "${SENTINEL_PASSWORD:-}" ]; then
@@ -157,6 +232,10 @@ spec:
                   optional: true
             - name: SENTINEL_HEADLESS_SERVICE
               value: "redis-sentinel-headless"
+            - name: SENTINEL_PEER_SCAN_COUNT
+              value: "3"
+            - name: REDIS_PEER_SCAN_COUNT
+              value: "3"
 
           resources:
             requests:
