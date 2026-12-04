@@ -57,9 +57,9 @@ spec:
             apiVersion: v1
             kind: Pod
         - podLogs:
-            selector: app=redis
+            selector: app.kubernetes.io/name=redis,app.kubernetes.io/role=server
         - podLogs:
-            selector: app=redis-sentinel
+            selector: app.kubernetes.io/name=redis,app.kubernetes.io/role=sentinel
         - events: {}
 
     - name: verify-auth-replication-and-sentinel
@@ -154,7 +154,7 @@ spec:
               fi
       catch:
         - podLogs:
-            selector: app=redis
+            selector: app.kubernetes.io/name=redis,app.kubernetes.io/role=server
         - podLogs:
-            selector: app=redis-sentinel
+            selector: app.kubernetes.io/name=redis,app.kubernetes.io/role=sentinel
         - events: {}
