@@ -1,0 +1,147 @@
+name: Test Manifests
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  detect-changes:
+    runs-on: ubuntu-latest
+    outputs:
+      reloader: ${{ steps.filter.outputs.reloader }}
+      keel: ${{ steps.filter.outputs.keel }}
+      redis: ${{ steps.filter.outputs.redis }}
+      opensearch: ${{ steps.filter.outputs.opensearch }}
+      run_all: ${{ github.event_name != 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            reloader:
+              - 'components/reloader/**'
+              - 'tests/reloader/**'
+              - 'tests/e2e/reloader/**'
+              - '.github/workflows/test.yml'
+            keel:
+              - 'components/keel/**'
+              - 'tests/keel/**'
+              - 'tests/e2e/keel/**'
+              - '.github/workflows/test.yml'
+            redis:
+              - 'components/redis/**'
+              - 'examples/redis/**'
+              - 'tests/redis/**'
+              - 'tests/e2e/redis/**'
+              - '.github/workflows/test.yml'
+            opensearch:
+              - 'components/opensearch/**'
+              - 'tests/opensearch/**'
+              - 'tests/e2e/opensearch/**'
+              - '.github/workflows/test.yml'
+
+  static:
+    name: Static Manifest & Schema Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PyYAML
+        run: pip install pyyaml
+
+      - name: Install kubeconform
+        run: |
+          curl -fsSL https://github.com/yannh/kubeconform/releases/download/v0.6.7/kubeconform-linux-amd64.tar.gz \
+            | tar -xz -C /usr/local/bin kubeconform
+
+      - name: Validate built-in Kubernetes schemas with kubeconform
+        run: |
+          set -euo pipefail
+          for dir in components/reloader components/keel components/redis examples/redis/overlays/dev; do
+            echo "::group::kubeconform $dir"
+            kubectl kustomize "$dir" | kubeconform -strict -summary
+            echo "::endgroup::"
+          done
+          for dir in components/opensearch components/opensearch/auditlog-retention tests/e2e/opensearch/overlay; do
+            echo "::group::kubeconform $dir"
+            kubectl kustomize "$dir" | kubeconform -strict -ignore-missing-schemas -summary
+            echo "::endgroup::"
+          done
+
+      - name: Run static manifest unit tests
+        run: |
+          python3 -m unittest \
+            tests/reloader/test_manifests.py \
+            tests/keel/test_manifests.py \
+            tests/redis/test_manifests.py \
+            tests/opensearch/test_manifests.py \
+            -v
+
+  redis-container-integration:
+    name: Redis Container Integration Tests
+    needs: [detect-changes, static]
+    if: needs.detect-changes.outputs.run_all == 'true' || needs.detect-changes.outputs.redis == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PyYAML
+        run: pip install pyyaml
+
+      - name: Run Redis container integration tests
+        env:
+          CONTAINER_RUNTIME: docker
+        run: python3 -m unittest tests/redis/test_integration.py -v
+
+  e2e:
+    name: E2E (${{ matrix.component }})
+    needs: [detect-changes, static]
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [reloader, keel, redis, opensearch]
+    if: needs.detect-changes.outputs.run_all == 'true' || needs.detect-changes.outputs[matrix.component] == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: manifest-tests-${{ matrix.component }}
+
+      - name: Install Chainsaw
+        uses: kyverno/action-install-chainsaw@v0.2.12
+
+      - name: Install OpenSearch Operator
+        if: matrix.component == 'opensearch'
+        run: |
+          helm repo add opensearch-operator https://opensearch-project.github.io/opensearch-k8s-operator/
+          helm repo update opensearch-operator
+          helm upgrade --install opensearch-operator opensearch-operator/opensearch-operator \
+            --namespace opensearch-operator-system \
+            --create-namespace \
+            --set webhook.enabled=false \
+            --set legacyAPI.enabled=false \
+            --wait \
+            --timeout 180s
+
+      - name: Run Chainsaw e2e tests
+        run: chainsaw test --test-dir "tests/e2e/${{ matrix.component }}"

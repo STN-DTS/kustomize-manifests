@@ -1,0 +1,97 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: keel
+spec:
+  timeouts:
+    apply: 30s
+    assert: 180s
+    exec: 60s
+  steps:
+    - name: deploy-keel
+      try:
+        - script:
+            content: kubectl apply --kustomize ../../../components/keel -n "$NAMESPACE"
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: Deployment
+              metadata:
+                name: keel
+              status:
+                availableReplicas: 1
+                readyReplicas: 1
+      catch:
+        - describe:
+            apiVersion: apps/v1
+            kind: Deployment
+            name: keel
+        - podLogs:
+            selector: app=keel
+        - events: {}
+
+    - name: verify-namespace-scoped-rbac
+      try:
+        - script:
+            content: |
+              set -euo pipefail
+              SA="system:serviceaccount:${NAMESPACE}:keel"
+
+              assert_can() {
+                local verb="$1"
+                local resource="$2"
+                local res
+                res=$(kubectl auth can-i "$verb" "$resource" -n "$NAMESPACE" --as="$SA")
+                if [ "$res" != "yes" ]; then
+                  echo "Expected $SA to be able to '$verb $resource' in $NAMESPACE, got: $res" >&2
+                  exit 1
+                fi
+              }
+
+              for verb in get list watch update patch; do
+                for resource in deployments.apps statefulsets.apps daemonsets.apps replicasets.apps; do
+                  assert_can "$verb" "$resource"
+                done
+              done
+
+              for verb in get list watch delete; do
+                assert_can "$verb" pods
+              done
+
+              for verb in get list watch; do
+                assert_can "$verb" secrets
+                assert_can "$verb" cronjobs.batch
+              done
+
+              # Keel is namespace-scoped: it must NOT have cluster-wide or cross-namespace access.
+              if [ "$(kubectl auth can-i list deployments.apps --all-namespaces --as="$SA" || true)" = "yes" ]; then
+                echo "Expected $SA to be denied cluster-wide deployment listing" >&2
+                exit 1
+              fi
+
+              if [ "$(kubectl auth can-i list deployments.apps -n kube-system --as="$SA" || true)" = "yes" ]; then
+                echo "Expected $SA to be denied deployment listing in kube-system" >&2
+                exit 1
+              fi
+      catch:
+        - describe:
+            apiVersion: rbac.authorization.k8s.io/v1
+            kind: Role
+            name: keel
+        - describe:
+            apiVersion: rbac.authorization.k8s.io/v1
+            kind: RoleBinding
+            name: keel
+
+    - name: verify-keel-health-and-webhook-endpoint
+      try:
+        - script:
+            content: |
+              set -euo pipefail
+              POD=$(kubectl get pods -n "$NAMESPACE" -l app=keel -o jsonpath='{.items[0].metadata.name}')
+              # Verify Keel's HTTP server on port 9300 is up and responding on /healthz
+              kubectl get --raw "/api/v1/namespaces/${NAMESPACE}/pods/${POD}:9300/proxy/healthz" >/dev/null
+      catch:
+        - podLogs:
+            selector: app=keel
+        - events: {}

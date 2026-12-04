@@ -1,0 +1,100 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: opensearch
+spec:
+  timeouts:
+    apply: 30s
+    assert: 360s
+    cleanup: 120s
+    exec: 120s
+  steps:
+    - name: verify-operator-crds-installed
+      try:
+        - script:
+            content: |
+              set -euo pipefail
+              for crd in \
+                opensearchclusters.opensearch.org \
+                opensearchroles.opensearch.org \
+                opensearchismpolicies.opensearch.org; do
+                kubectl get crd "$crd" >/dev/null
+              done
+
+    - name: deploy-opensearch-overlay
+      try:
+        - script:
+            content: kubectl apply --kustomize ./overlay -n "$NAMESPACE"
+        - assert:
+            resource:
+              apiVersion: opensearch.org/v1
+              kind: OpenSearchCluster
+              metadata:
+                name: opensearch-test
+              status:
+                phase: RUNNING
+                initialized: true
+        - assert:
+            resource:
+              apiVersion: opensearch.org/v1
+              kind: OpensearchRole
+              metadata:
+                name: app-readwrite-test
+              status:
+                state: CREATED
+        - assert:
+            resource:
+              apiVersion: opensearch.org/v1
+              kind: OpenSearchISMPolicy
+              metadata:
+                name: security-auditlog-retention-test
+              status:
+                state: CREATED
+      catch:
+        - describe:
+            apiVersion: opensearch.org/v1
+            kind: OpenSearchCluster
+            name: opensearch-test
+        - describe:
+            apiVersion: opensearch.org/v1
+            kind: OpensearchRole
+            name: app-readwrite-test
+        - describe:
+            apiVersion: opensearch.org/v1
+            kind: OpenSearchISMPolicy
+            name: security-auditlog-retention-test
+        - describe:
+            apiVersion: v1
+            kind: Pod
+        - podLogs:
+            selector: opster.io/opensearch-cluster=opensearch-test
+        - events: {}
+
+    - name: verify-opensearch-api-role-and-ism-policy
+      try:
+        - script:
+            content: |
+              set -euo pipefail
+              ADMIN_USER=$(kubectl get secret opensearch-admin-credentials-test -n "$NAMESPACE" -o jsonpath='{.data.username}' | base64 -d)
+              ADMIN_PASS=$(kubectl get secret opensearch-admin-credentials-test -n "$NAMESPACE" -o jsonpath='{.data.password}' | base64 -d)
+              POD="opensearch-test-nodes-0"
+
+              # 1. Cluster health endpoint responds over HTTPS with admin auth
+              HEALTH=$(kubectl exec -n "$NAMESPACE" "$POD" -c opensearch -- \
+                curl -skf -u "${ADMIN_USER}:${ADMIN_PASS}" "https://localhost:9200/_cluster/health")
+              echo "Cluster health: $HEALTH"
+
+              # 2. Reconciled OpensearchRole exists in OpenSearch Security
+              ROLE=$(kubectl exec -n "$NAMESPACE" "$POD" -c opensearch -- \
+                curl -skf -u "${ADMIN_USER}:${ADMIN_PASS}" "https://localhost:9200/_plugins/_security/api/roles/app-readwrite-test")
+              echo "$ROLE" | grep -q "app-\*"
+              echo "$ROLE" | grep -q "indices:data/write/bulk\*"
+
+              # 3. Reconciled OpenSearchISMPolicy exists in ISM
+              POLICY=$(kubectl exec -n "$NAMESPACE" "$POD" -c opensearch -- \
+                curl -skf -u "${ADMIN_USER}:${ADMIN_PASS}" "https://localhost:9200/_plugins/_ism/policies/security-auditlog-retention")
+              echo "$POLICY" | grep -q "security-auditlog-\*"
+      catch:
+        - podLogs:
+            selector: opster.io/opensearch-cluster=opensearch-test
+        - events: {}

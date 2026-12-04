@@ -1,0 +1,7 @@
+apiVersion: opensearch.org/v1
+kind: OpensearchRole
+metadata:
+  name: app-readwrite
+spec:
+  opensearchCluster:
+    name: opensearch-test

@@ -1,0 +1,16 @@
+# Disposable single-node OpenSearch overlay for Chainsaw e2e testing.
+# Not for production use: uses emptyDir storage and test-only credentials.
+
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+nameSuffix: -test
+
+resources:
+  - ../../../../components/opensearch
+  - ../../../../components/opensearch/auditlog-retention
+  - ./secrets.yaml
+
+patches:
+  - path: ./cluster-patch.yaml
+  - path: ./role-patch.yaml
+  - path: ./auditlog-retention-patch.yaml

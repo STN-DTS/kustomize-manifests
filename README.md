@@ -155,20 +155,69 @@ create an overlay:
 
 ## Testing
 
-The Redis test suite validates both rendered Kustomize manifests and live
-multi-node Redis + Sentinel behavior (replication, workload ACLs, probes,
-failover, `masterauth`, in-place restarts after `CONFIG REWRITE`, pod
+Manifests are tested across three layers (and run automatically in
+[`.github/workflows/test.yml`](.github/workflows/test.yml)):
+
+### 1. Static manifest & schema tests (no cluster required)
+
+Requires `kubectl`, Python 3 with PyYAML, and optionally `kubeconform`:
+
+```bash
+# Run static manifest tests for all components
+python3 -m unittest \
+  tests/reloader/test_manifests.py \
+  tests/keel/test_manifests.py \
+  tests/redis/test_manifests.py \
+  tests/opensearch/test_manifests.py \
+  -v
+
+# Validate rendered Kubernetes schemas with kubeconform
+kubectl kustomize components/reloader | kubeconform -strict -summary
+kubectl kustomize components/keel | kubeconform -strict -summary
+kubectl kustomize components/redis | kubeconform -strict -summary
+kubectl kustomize examples/redis/overlays/dev | kubeconform -strict -summary
+```
+
+### 2. Redis container integration tests
+
+Validates live multi-node Redis + Sentinel behavior (replication, workload ACLs,
+probes, failover, `masterauth`, in-place restarts after `CONFIG REWRITE`, pod
 recreation, and optional Sentinel authentication) using `podman` or `docker`:
 
 ```bash
-# Static manifest tests only (requires kubectl + Python 3 with PyYAML)
-python3 -m unittest tests/redis/test_manifests.py -v
-
-# Live container integration tests (requires podman or docker)
 python3 -m unittest tests/redis/test_integration.py -v
+```
 
-# Run all Redis tests
-python3 -m unittest discover -s tests/redis -v
+### 3. Live Kubernetes end-to-end tests (`kind` + Chainsaw)
+
+Each component has a [Chainsaw](https://kyverno.github.io/chainsaw/) e2e test
+under `tests/e2e/<component>/` that deploys into an isolated ephemeral namespace
+on a local [`kind`](https://kind.sigs.k8s.io/) cluster and verifies live
+Kubernetes behavior (RBAC, controller reconciliation, StatefulSets/PDBs, and
+operator CRs):
+
+```bash
+# Create an ephemeral kind cluster
+kind create cluster --name manifest-tests
+
+# Run Reloader, Keel, and Redis e2e tests
+chainsaw test \
+  --test-dir tests/e2e/reloader \
+  --test-dir tests/e2e/keel \
+  --test-dir tests/e2e/redis
+
+# For OpenSearch, install the OpenSearch Operator first, then run its e2e test
+helm repo add opensearch-operator https://opensearch-project.github.io/opensearch-k8s-operator/
+helm upgrade --install opensearch-operator opensearch-operator/opensearch-operator \
+  --namespace opensearch-operator-system \
+  --create-namespace \
+  --set webhook.enabled=false \
+  --set legacyAPI.enabled=false \
+  --wait
+chainsaw test --test-dir tests/e2e/opensearch
+
+# Clean up the temporary cluster
+kind delete cluster --name manifest-tests
 ```
 
 ## Resources

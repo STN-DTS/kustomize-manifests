@@ -1,0 +1,114 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: redis
+spec:
+  timeouts:
+    apply: 30s
+    assert: 240s
+    cleanup: 120s
+    exec: 120s
+  steps:
+    - name: deploy-redis-dev-overlay
+      try:
+        - script:
+            content: kubectl apply --kustomize ../../../examples/redis/overlays/dev -n "$NAMESPACE"
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: StatefulSet
+              metadata:
+                name: redis-dev
+              status:
+                readyReplicas: 3
+                currentReplicas: 3
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: StatefulSet
+              metadata:
+                name: redis-sentinel-dev
+              status:
+                readyReplicas: 1
+                currentReplicas: 1
+        - assert:
+            resource:
+              apiVersion: policy/v1
+              kind: PodDisruptionBudget
+              metadata:
+                name: redis-dev
+              status:
+                currentHealthy: 3
+                disruptionsAllowed: 1
+        - assert:
+            resource:
+              apiVersion: policy/v1
+              kind: PodDisruptionBudget
+              metadata:
+                name: redis-sentinel-dev
+              status:
+                currentHealthy: 1
+                disruptionsAllowed: 1
+      catch:
+        - describe:
+            apiVersion: apps/v1
+            kind: StatefulSet
+        - describe:
+            apiVersion: v1
+            kind: Pod
+        - podLogs:
+            selector: app=redis
+        - podLogs:
+            selector: app=redis-sentinel
+        - events: {}
+
+    - name: verify-auth-replication-and-sentinel
+      try:
+        - script:
+            content: |
+              set -euo pipefail
+              REDIS_PASS=$(kubectl get secret redis-secret-dev -n "$NAMESPACE" -o jsonpath='{.data.password}' | base64 -d)
+
+              # 1. Unauthenticated access must be rejected
+              UNAUTH=$(kubectl exec -n "$NAMESPACE" redis-dev-0 -c redis -- redis-cli --no-auth-warning PING 2>&1 || true)
+              if ! echo "$UNAUTH" | grep -q "NOAUTH"; then
+                echo "Expected NOAUTH for unauthenticated PING, got: $UNAUTH" >&2
+                exit 1
+              fi
+
+              # 2. Primary reports role:master with 2 connected replicas
+              INFO=$(kubectl exec -n "$NAMESPACE" redis-dev-0 -c redis -- env REDISCLI_AUTH="$REDIS_PASS" redis-cli --no-auth-warning INFO replication)
+              echo "$INFO" | grep -q "role:master"
+              echo "$INFO" | grep -q "connected_slaves:2"
+
+              # 3. Write on primary and read back from both replicas
+              TEST_VAL="chainsaw-e2e-ok"
+              kubectl exec -n "$NAMESPACE" redis-dev-0 -c redis -- env REDISCLI_AUTH="$REDIS_PASS" redis-cli --no-auth-warning SET e2e:key "$TEST_VAL" | grep -qx "OK"
+
+              for replica in redis-dev-1 redis-dev-2; do
+                for i in $(seq 1 15); do
+                  GOT=$(kubectl exec -n "$NAMESPACE" "$replica" -c redis -- env REDISCLI_AUTH="$REDIS_PASS" redis-cli --no-auth-warning GET e2e:key)
+                  if [ "$GOT" = "$TEST_VAL" ]; then
+                    break
+                  fi
+                  sleep 1
+                done
+                if [ "$GOT" != "$TEST_VAL" ]; then
+                  echo "Replica $replica returned '$GOT', expected '$TEST_VAL'" >&2
+                  exit 1
+                fi
+              done
+
+              # 4. Sentinel tracks the primary over headless Service DNS
+              MASTER_HOST=$(kubectl exec -n "$NAMESPACE" redis-sentinel-dev-0 -c sentinel -- redis-cli -p 26379 SENTINEL get-master-addr-by-name mymaster | head -n 1)
+              echo "Sentinel reports master: $MASTER_HOST"
+              if [ -z "$MASTER_HOST" ]; then
+                echo "Sentinel returned empty master address" >&2
+                exit 1
+              fi
+      catch:
+        - podLogs:
+            selector: app=redis
+        - podLogs:
+            selector: app=redis-sentinel
+        - events: {}
