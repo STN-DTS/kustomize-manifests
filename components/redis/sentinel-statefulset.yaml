@@ -114,9 +114,26 @@ spec:
                 sentinel_fqdn="${POD_NAME}.${SENTINEL_HEADLESS_SERVICE}.${POD_NAMESPACE}.svc.cluster.local"
               fi
               sent_domain="${sentinel_fqdn#${POD_NAME}.}"
-              cluster_suffix="${sent_domain#*.}"
+              if [[ "$sent_domain" == *.* ]]; then
+                cluster_suffix="${sent_domain#*.}"
+              else
+                cluster_suffix="${POD_NAMESPACE}.svc.cluster.local"
+              fi
               echo "Sentinel Pod: $POD_NAME (Ordinal: $ordinal)"
               echo "FQDN: $sentinel_fqdn (IP: $POD_IP)"
+
+              # Expand short <pod>.<headless-svc> names to FQDNs so Sentinel's
+              # monitored host matches Redis's replica-announce-ip and avoids
+              # duplicate known-replica entries after failover.
+              expand_short_host() {
+                local host="$1"
+                local rest="${host#*.}"
+                if [ -n "$host" ] && [ "$rest" != "$host" ] && [[ "$rest" != *.* ]]; then
+                  printf '%s.%s' "$host" "$cluster_suffix"
+                else
+                  printf '%s' "$host"
+                fi
+              }
 
               # Parse the configured monitor line so overlays' master name, quorum,
               # and suffixed Redis headless service are preserved during discovery.
@@ -127,6 +144,7 @@ spec:
               monitor_line=$(grep -E '^[[:space:]]*sentinel[[:space:]]+monitor[[:space:]]+' /mnt/sentinel-custom.conf | tail -n 1 || true)
               if [ -n "$monitor_line" ]; then
                 read -r _ _ master_name static_host static_port quorum <<< "$monitor_line"
+                static_host=$(expand_short_host "$static_host")
               fi
 
               # 1. Discover current primary from peer Sentinels before falling back to static config.
@@ -146,7 +164,7 @@ spec:
                   reported_host=$(printf '%s\n' "$peer_info" | sed -n '1p')
                   reported_port=$(printf '%s\n' "$peer_info" | sed -n '2p')
                   if [ -n "$reported_host" ] && [[ ! "$reported_host" =~ [[:space:]] ]] && [[ "$reported_port" =~ ^[0-9]+$ ]]; then
-                    discovered_host="$reported_host"
+                    discovered_host=$(expand_short_host "$reported_host")
                     discovered_port="$reported_port"
                     echo "Discovered primary via peer Sentinel (${peer_sent}): ${discovered_host}:${discovered_port}"
                     break
@@ -179,13 +197,16 @@ spec:
                 fi
               fi
 
+              target_host="${discovered_host:-$static_host}"
+              target_port="${discovered_port:-$static_port}"
+
               escaped_redis_pass=$(escape_redis_str "$REDIS_PASSWORD")
 
               {
                 cat /mnt/sentinel.conf
                 printf '\n'
-                if [ -n "$discovered_host" ] && [ -n "$quorum" ]; then
-                  awk -v name="$master_name" -v host="$discovered_host" -v port="$discovered_port" -v quorum="$quorum" '
+                if [ -n "$target_host" ] && [ -n "$quorum" ]; then
+                  awk -v name="$master_name" -v host="$target_host" -v port="$target_port" -v quorum="$quorum" '
                     /^[[:space:]]*sentinel[[:space:]]+monitor[[:space:]]+/ && $3 == name {
                       print "sentinel monitor " name " " host " " port " " quorum
                       next

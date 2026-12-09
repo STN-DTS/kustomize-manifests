@@ -131,7 +131,7 @@ spec:
               MASTER_PORT=$(echo "$MASTER_ADDR" | sed -n '2p')
               echo "Sentinel reports master: ${MASTER_HOST}:${MASTER_PORT}"
               case "$MASTER_HOST" in
-                "redis-dev-0.redis-headless-dev"|"redis-dev-0.redis-headless-dev.${NAMESPACE}.svc."*)
+                "redis-dev-0.redis-headless-dev.${NAMESPACE}.svc."*)
                   ;;
                 *)
                   echo "Unexpected Sentinel master host: '${MASTER_HOST}'" >&2

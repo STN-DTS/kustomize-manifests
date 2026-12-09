@@ -7,6 +7,12 @@ Releases follow the repository tagging convention:
 
 ## [Unreleased]
 
+### Fixed
+- Normalized short `<pod>.<service>` monitor hosts in `init-sentinel` (both
+  static `sentinel-custom.conf` fallbacks and peer Sentinel responses) to
+  namespace-qualified FQDNs matching `replica-announce-ip`, preventing duplicate
+  `sentinel known-replica` entries for `redis-0` after failover.
+
 ## [redis-8.12.0.001] - 2026-12-04
 
 ### Upgrade Notes

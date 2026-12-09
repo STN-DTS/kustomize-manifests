@@ -453,6 +453,14 @@ class TestRedisHAIntegration(unittest.TestCase):
             desc="demoted redis-0 replicating with master_link_status:up",
         )
 
+        # Verify Sentinel tracks exactly 2 replicas (no duplicate short-name + FQDN entry for redis-0)
+        def two_fqdn_replicas() -> bool:
+            raw = self.cluster.exec_sentinel_cli(0, "--raw", "sentinel", "replicas", "mymaster", check=False).stdout.splitlines()
+            ips = [raw[i + 1] for i in range(len(raw) - 1) if raw[i] == "ip"]
+            return len(ips) == 2 and all(ip.endswith(".redis-headless.default.svc.cluster.local") for ip in ips)
+
+        self.cluster.wait_until(two_fqdn_replicas, timeout=15.0, desc="exactly 2 FQDN replicas in Sentinel")
+
         # Write through promoted primary and verify it replicates back to demoted redis-0
         self.assertEqual(self.cluster.exec_redis_cli(new_idx, "set", "idx:after-failover", "yes").stdout.strip(), "OK")
 
@@ -621,6 +629,15 @@ class TestRedisSentinelAuthIntegration(unittest.TestCase):
         cluster = RedisClusterHarness(runtime, docs, sentinel_pass=SENTINEL_PASS)
 
         try:
+            # Cold-start init-sentinel (before any Redis or peer Sentinel is up) must expand
+            # the short static monitor host to an FQDN matching Redis's replica-announce-ip.
+            cold_sent_conf = cluster.run_init_sentinel(0, pod_ip="10.89.11.20")
+            self.assertIn(
+                "sentinel monitor mymaster redis-0.redis-headless.default.svc.cluster.local 6379 2",
+                cold_sent_conf.read_text(),
+                "Cold-start init-sentinel must expand short monitor host to FQDN",
+            )
+
             cluster.run_init_redis(0, pod_ip="10.89.11.10")
             cluster.start_redis(0)
             cluster.wait_until(
@@ -628,7 +645,6 @@ class TestRedisSentinelAuthIntegration(unittest.TestCase):
                 desc="redis-0 ready",
             )
 
-            cluster.run_init_sentinel(0, pod_ip="10.89.11.20")
             cluster.start_sentinel(0)
             cluster.wait_until(
                 lambda: cluster.exec_sentinel_cli(0, "ping", check=False).stdout.strip() == "PONG",
