@@ -7,6 +7,8 @@ Releases follow the repository tagging convention:
 
 ## [Unreleased]
 
+## [redis-8.12.0.002] - 2026-12-09
+
 ### Fixed
 - Normalized short `<pod>.<service>` monitor hosts in `init-sentinel` (both
   static `sentinel-custom.conf` fallbacks and peer Sentinel responses) to
@@ -85,7 +87,8 @@ Releases follow the repository tagging convention:
   component (`components/redis/`) and development overlay
   (`examples/redis/overlays/dev/`).
 
-[Unreleased]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.0.001...HEAD
+[Unreleased]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.0.002...HEAD
+[redis-8.12.0.002]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.0.001...redis-8.12.0.002
 [redis-8.12.0.001]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.0.000...redis-8.12.0.001
 [redis-8.12.0.000]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.10.3.000...redis-8.12.0.000
 [redis-8.10.3.000]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.2.5.000...redis-8.10.3.000
