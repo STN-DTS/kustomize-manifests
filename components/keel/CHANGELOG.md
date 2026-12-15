@@ -7,6 +7,14 @@ Releases follow the repository tagging convention:
 
 ## [Unreleased]
 
+## [keel-0.22.4.001] - 2026-12-15
+
+### Changed
+- Hardened the `keel` pod and container `securityContext` by setting pod
+  `seccompProfile.type: RuntimeDefault` and container
+  `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, and
+  `capabilities.drop: [ALL]`.
+
 ## [keel-0.22.4.000] - 2026-11-11
 
 ### Changed
@@ -24,6 +32,7 @@ Releases follow the repository tagging convention:
   (`keel-deployment.yaml`, `keel-service-account.yaml`, `keel-role.yaml`,
   `keel-role-binding.yaml`, and `kustomization.yaml`).
 
-[Unreleased]: https://github.com/STN-DTS/kustomize-manifests/compare/keel-0.22.4.000...HEAD
+[Unreleased]: https://github.com/STN-DTS/kustomize-manifests/compare/keel-0.22.4.001...HEAD
+[keel-0.22.4.001]: https://github.com/STN-DTS/kustomize-manifests/compare/keel-0.22.4.000...keel-0.22.4.001
 [keel-0.22.4.000]: https://github.com/STN-DTS/kustomize-manifests/compare/keel-0.21.1.000...keel-0.22.4.000
 [keel-0.21.1.000]: https://github.com/STN-DTS/kustomize-manifests/releases/tag/keel-0.21.1.000

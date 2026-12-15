@@ -95,6 +95,24 @@ class TestKeelBaseManifests(unittest.TestCase):
             "metadata.namespace",
         )
 
+        # Verify Keel can update CronJobs
+        cronjob_rules = [
+            rule for rule in role["rules"] if "cronjobs" in rule.get("resources", [])
+        ]
+        self.assertEqual(len(cronjob_rules), 1)
+        self.assertIn("update", cronjob_rules[0]["verbs"])
+
+    def test_security_context_hardening(self) -> None:
+        deployment = find_doc(self.docs, "Deployment", "keel")
+        pod_spec = deployment["spec"]["template"]["spec"]
+        pod_sc = pod_spec.get("securityContext", {})
+        self.assertEqual(pod_sc.get("seccompProfile", {}).get("type"), "RuntimeDefault")
+
+        container_sc = pod_spec["containers"][0].get("securityContext", {})
+        self.assertTrue(container_sc.get("readOnlyRootFilesystem"))
+        self.assertIs(container_sc.get("allowPrivilegeEscalation"), False)
+        self.assertIn("ALL", container_sc.get("capabilities", {}).get("drop", []))
+
 
 if __name__ == "__main__":
     unittest.main()
