@@ -73,7 +73,12 @@ spec:
             requests:
               cpu: 10m
               memory: 128Mi
-          securityContext: {}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
       securityContext:
         runAsNonRoot: true
         runAsUser: 65534

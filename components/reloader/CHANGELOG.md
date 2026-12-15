@@ -7,6 +7,13 @@ Releases follow the repository tagging convention:
 
 ## [Unreleased]
 
+## [reloader-1.4.25.001] - 2026-12-15
+
+### Changed
+- Hardened the `reloader` container `securityContext` by setting
+  `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, and
+  `capabilities.drop: [ALL]`.
+
 ## [reloader-1.4.25.000] - 2026-12-15
 
 ### Changed
@@ -37,7 +44,8 @@ Releases follow the repository tagging convention:
   (`reloader-deployment.yaml`, `reloader-service-account.yaml`,
   `reloader-role.yaml`, `reloader-role-binding.yaml`, and `kustomization.yaml`).
 
-[Unreleased]: https://github.com/STN-DTS/kustomize-manifests/compare/reloader-1.4.25.000...HEAD
+[Unreleased]: https://github.com/STN-DTS/kustomize-manifests/compare/reloader-1.4.25.001...HEAD
+[reloader-1.4.25.001]: https://github.com/STN-DTS/kustomize-manifests/compare/reloader-1.4.25.000...reloader-1.4.25.001
 [reloader-1.4.25.000]: https://github.com/STN-DTS/kustomize-manifests/compare/reloader-1.4.24.000...reloader-1.4.25.000
 [reloader-1.4.24.000]: https://github.com/STN-DTS/kustomize-manifests/compare/reloader-1.4.10.001...reloader-1.4.24.000
 [reloader-1.4.10.001]: https://github.com/STN-DTS/kustomize-manifests/compare/reloader-1.4.10.000...reloader-1.4.10.001

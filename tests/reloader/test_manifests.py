@@ -103,6 +103,10 @@ class TestReloaderBaseManifests(unittest.TestCase):
         self.assertEqual(pod_sc.get("seccompProfile", {}).get("type"), "RuntimeDefault")
 
         container = pod_spec["containers"][0]
+        container_sc = container.get("securityContext", {})
+        self.assertTrue(container_sc.get("readOnlyRootFilesystem"))
+        self.assertIs(container_sc.get("allowPrivilegeEscalation"), False)
+        self.assertIn("ALL", container_sc.get("capabilities", {}).get("drop", []))
         self.assertEqual(container["livenessProbe"]["httpGet"]["path"], "/live")
         self.assertEqual(container["readinessProbe"]["httpGet"]["path"], "/metrics")
 
