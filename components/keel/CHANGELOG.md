@@ -7,6 +7,13 @@ Releases follow the repository tagging convention:
 
 ## [Unreleased]
 
+## [keel-0.22.4.002] - 2026-12-15
+
+### Fixed
+- Mounted a writable `emptyDir` volume (`sizeLimit: 64Mi`) at `/data` with pod
+  `securityContext.fsGroup: 666` so Keel can initialize and write its SQLite
+  database (`/data/keel.db`) when `readOnlyRootFilesystem: true` is enabled.
+
 ## [keel-0.22.4.001] - 2026-12-15
 
 ### Changed
@@ -32,7 +39,8 @@ Releases follow the repository tagging convention:
   (`keel-deployment.yaml`, `keel-service-account.yaml`, `keel-role.yaml`,
   `keel-role-binding.yaml`, and `kustomization.yaml`).
 
-[Unreleased]: https://github.com/STN-DTS/kustomize-manifests/compare/keel-0.22.4.001...HEAD
+[Unreleased]: https://github.com/STN-DTS/kustomize-manifests/compare/keel-0.22.4.002...HEAD
+[keel-0.22.4.002]: https://github.com/STN-DTS/kustomize-manifests/compare/keel-0.22.4.001...keel-0.22.4.002
 [keel-0.22.4.001]: https://github.com/STN-DTS/kustomize-manifests/compare/keel-0.22.4.000...keel-0.22.4.001
 [keel-0.22.4.000]: https://github.com/STN-DTS/kustomize-manifests/compare/keel-0.21.1.000...keel-0.22.4.000
 [keel-0.21.1.000]: https://github.com/STN-DTS/kustomize-manifests/releases/tag/keel-0.21.1.000

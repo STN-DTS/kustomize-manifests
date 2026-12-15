@@ -32,7 +32,17 @@ spec:
               drop:
                 - ALL
             readOnlyRootFilesystem: true
+          volumeMounts:
+            # Keel initializes its SQLite database at /data/keel.db (XDG_DATA_HOME=/data),
+            # which requires a writable mount when readOnlyRootFilesystem is enabled.
+            - name: data
+              mountPath: /data
       securityContext:
+        fsGroup: 666
         seccompProfile:
           type: RuntimeDefault
       serviceAccountName: keel
+      volumes:
+        - name: data
+          emptyDir:
+            sizeLimit: 64Mi

@@ -106,12 +106,19 @@ class TestKeelBaseManifests(unittest.TestCase):
         deployment = find_doc(self.docs, "Deployment", "keel")
         pod_spec = deployment["spec"]["template"]["spec"]
         pod_sc = pod_spec.get("securityContext", {})
+        self.assertEqual(pod_sc.get("fsGroup"), 666)
         self.assertEqual(pod_sc.get("seccompProfile", {}).get("type"), "RuntimeDefault")
 
-        container_sc = pod_spec["containers"][0].get("securityContext", {})
+        container = pod_spec["containers"][0]
+        container_sc = container.get("securityContext", {})
         self.assertTrue(container_sc.get("readOnlyRootFilesystem"))
         self.assertIs(container_sc.get("allowPrivilegeEscalation"), False)
         self.assertIn("ALL", container_sc.get("capabilities", {}).get("drop", []))
+
+        mounts = {m["name"]: m["mountPath"] for m in container.get("volumeMounts", [])}
+        self.assertEqual(mounts.get("data"), "/data")
+        volumes = {v["name"]: v for v in pod_spec.get("volumes", [])}
+        self.assertIn("emptyDir", volumes.get("data", {}))
 
 
 if __name__ == "__main__":
