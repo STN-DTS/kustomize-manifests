@@ -258,12 +258,12 @@ spec:
             - name: REDIS_PEER_SCAN_COUNT
               value: "3"
 
+          # CPU limits are intentionally omitted to avoid CFS throttling.
           resources:
             requests:
               cpu: 50m
               memory: 64Mi
             limits:
-              cpu: 200m
               memory: 128Mi
 
           securityContext:
@@ -306,13 +306,13 @@ spec:
             - redis-sentinel
             - /etc/redis/sentinel.conf
 
-          # Resource requests and limits
+          # Resource requests and memory limit.
+          # CPU limits are intentionally omitted to avoid CFS throttling.
           resources:
             requests:
               cpu: 50m
-              memory: 128Mi
+              memory: 64Mi
             limits:
-              cpu: 200m
               memory: 256Mi
 
           #

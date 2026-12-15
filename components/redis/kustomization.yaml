@@ -18,11 +18,11 @@ labels:
       app.kubernetes.io/component: database
       app.kubernetes.io/managed-by: kustomize
       app.kubernetes.io/part-of: redis
-      app.kubernetes.io/version: 8.12.0
+      app.kubernetes.io/version: 8.12.2
 
 images:
   - name: docker.io/library/redis
-    newTag: 8.12.0-trixie
+    newTag: 8.12.2-trixie
 
 # Generate ConfigMaps from the local config files. Kustomize appends a
 # content-hash suffix to each generated ConfigMap name; when the file

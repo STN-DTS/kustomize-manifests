@@ -7,6 +7,19 @@ Releases follow the repository tagging convention:
 
 ## [Unreleased]
 
+## [redis-8.12.2.000] - 2026-12-15
+
+### Changed
+- Upgraded Redis image (`docker.io/library/redis`) and `app.kubernetes.io/version`
+  label from `8.12.0-trixie` to `8.12.2-trixie`.
+- Removed `resources.limits.cpu` from `redis`, `init-redis`, `sentinel`, and
+  `init-sentinel` (and the `examples/redis/overlays/dev` patches) to avoid CFS
+  throttling.
+- Lowered `sentinel` `resources.requests.memory` from `128Mi` to `64Mi`
+  (keeping `requests.cpu: 50m` and `limits.memory: 256Mi`) based on observed
+  cluster usage (~21–27 MiB/pod); kept `redis` requests at `100m` / `256Mi` to
+  match `maxmemory 256mb` and preserve CFS share.
+
 ## [redis-8.12.0.002] - 2026-12-09
 
 ### Fixed
@@ -87,7 +100,8 @@ Releases follow the repository tagging convention:
   component (`components/redis/`) and development overlay
   (`examples/redis/overlays/dev/`).
 
-[Unreleased]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.0.002...HEAD
+[Unreleased]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.2.000...HEAD
+[redis-8.12.2.000]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.0.002...redis-8.12.2.000
 [redis-8.12.0.002]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.0.001...redis-8.12.0.002
 [redis-8.12.0.001]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.0.000...redis-8.12.0.001
 [redis-8.12.0.000]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.10.3.000...redis-8.12.0.000

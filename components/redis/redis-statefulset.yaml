@@ -278,12 +278,12 @@ spec:
             - name: REDIS_PEER_SCAN_COUNT
               value: "3"
 
+          # CPU limits are intentionally omitted to avoid CFS throttling.
           resources:
             requests:
               cpu: 50m
               memory: 64Mi
             limits:
-              cpu: 200m
               memory: 128Mi
 
           securityContext:
@@ -325,13 +325,13 @@ spec:
             - redis-server
             - /etc/redis/redis.conf
 
-          # Resource requests and limits (keep maxmemory <= 50% of memory limit for fork CoW headroom)
+          # Resource requests and memory limit (keep maxmemory <= 50% of memory limit for fork CoW headroom).
+          # CPU limits are intentionally omitted to avoid CFS throttling.
           resources:
             requests:
               cpu: 100m
               memory: 256Mi
             limits:
-              cpu: 500m
               memory: 768Mi
 
           #

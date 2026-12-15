@@ -222,6 +222,24 @@ class TestRedisBaseManifests(unittest.TestCase):
         sent_main_env = env_map(sent_pod["containers"][0])
         self.assertTrue(sent_main_env["SENTINEL_PASSWORD"]["valueFrom"]["secretKeyRef"]["optional"])
 
+    def test_resources_omit_cpu_limits_and_set_requests(self) -> None:
+        expected = {
+            ("redis", "init-redis"): ("50m", "64Mi", "128Mi"),
+            ("redis", "redis"): ("100m", "256Mi", "768Mi"),
+            ("redis-sentinel", "init-sentinel"): ("50m", "64Mi", "128Mi"),
+            ("redis-sentinel", "sentinel"): ("50m", "64Mi", "256Mi"),
+        }
+        for sts_name in ("redis", "redis-sentinel"):
+            sts = find_doc(self.docs, "StatefulSet", sts_name)
+            pod_spec = sts["spec"]["template"]["spec"]
+            for container in pod_spec.get("initContainers", []) + pod_spec.get("containers", []):
+                resources = container["resources"]
+                req_cpu, req_mem, lim_mem = expected[(sts_name, container["name"])]
+                self.assertNotIn("cpu", resources.get("limits", {}), f"{sts_name}/{container['name']} must omit CPU limit")
+                self.assertEqual(resources["requests"]["cpu"], req_cpu)
+                self.assertEqual(resources["requests"]["memory"], req_mem)
+                self.assertEqual(resources["limits"]["memory"], lim_mem)
+
 
 class TestRedisDevOverlay(unittest.TestCase):
     docs: list[dict[str, Any]]
