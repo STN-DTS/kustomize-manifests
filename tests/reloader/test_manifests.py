@@ -106,6 +106,16 @@ class TestReloaderBaseManifests(unittest.TestCase):
         self.assertEqual(container["livenessProbe"]["httpGet"]["path"], "/live")
         self.assertEqual(container["readinessProbe"]["httpGet"]["path"], "/metrics")
 
+    def test_resources_omit_cpu_limit_and_set_requests(self) -> None:
+        deployment = find_doc(self.docs, "Deployment", "reloader")
+        container = deployment["spec"]["template"]["spec"]["containers"][0]
+        resources = container["resources"]
+        self.assertNotIn("cpu", resources.get("limits", {}))
+        self.assertEqual(resources["limits"]["memory"], "512Mi")
+        self.assertEqual(resources["requests"]["cpu"], "10m")
+        self.assertEqual(resources["requests"]["memory"], "128Mi")
+        self.assertNotIn("GOMAXPROCS", env_map(container))
+
 
 if __name__ == "__main__":
     unittest.main()

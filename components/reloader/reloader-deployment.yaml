@@ -33,17 +33,12 @@ spec:
     spec:
       containers:
         # see https://github.com/stakater/Reloader/pkgs/container/reloader
-        - image: ghcr.io/stakater/reloader:v1.4.24
+        - image: ghcr.io/stakater/reloader:v1.4.25
           env:
             - name: KUBERNETES_NAMESPACE
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
-            - name: GOMAXPROCS
-              valueFrom:
-                resourceFieldRef:
-                  divisor: '1'
-                  resource: limits.cpu
             - name: GOMEMLIMIT
               valueFrom:
                 resourceFieldRef:
@@ -71,13 +66,13 @@ spec:
             periodSeconds: 10
             successThreshold: 1
             timeoutSeconds: 5
+          # CPU limits are intentionally omitted to avoid CFS throttling.
           resources:
             limits:
-              cpu: '1'
               memory: 512Mi
             requests:
               cpu: 10m
-              memory: 512Mi
+              memory: 128Mi
           securityContext: {}
       securityContext:
         runAsNonRoot: true
