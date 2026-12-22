@@ -201,7 +201,6 @@ spec:
 
               echo "Attempting primary discovery via Sentinel ($SENTINEL_HOST:26379)..."
               for attempt in 1 2 3; do
-                sentinel_info=""
                 if [ -n "${SENTINEL_PASSWORD:-}" ]; then
                   sentinel_info=$(VALKEYCLI_AUTH="$SENTINEL_PASSWORD" timeout 3s valkey-cli -h "$SENTINEL_HOST" -p 26379 --no-auth-warning --raw sentinel get-master-addr-by-name "$master_name" 2>/dev/null || true)
                 else
@@ -226,98 +225,95 @@ spec:
                 [ "$attempt" -lt 3 ] && sleep 1
               done
 
-              # 3b. Reconcile Sentinel answers against durable PVC role and live peers:
-              #     - If Sentinel reports self as primary while durable config says this pod was a replica,
-              #       Sentinel likely cold-started from static ordinal-0 fallback; fall back to peer/durable recovery.
-              #     - If Sentinel reports self as primary and durable role does not contradict, still ensure
-              #       no other Valkey peer is already an active primary.
-              #     - If Sentinel reports a different host than this pod's durable role (prior primary or
-              #       replica of another primary), verify the reported host is actually reachable as role:master
-              #       before accepting the role change.
+              # 3b. Always scan all Valkey peers to gather live roles and replica upstreams,
+              #     failing closed on any internal peer conflict.
+              peer_master_count=0
+              peer_master=""
+              peer_points_to_self=false
+              peer_reported_master=""
+              peer_replica_conflict=false
+              peer_count="${VALKEY_PEER_SCAN_COUNT:-3}"
+              for (( idx=0; idx<peer_count; idx++ )); do
+                [ "$idx" = "$ordinal" ] && continue
+                peer_fqdn="${statefulset}-${idx}.${fqdn_domain}"
+                peer_info=$(VALKEYCLI_AUTH="$VALKEY_PASSWORD" timeout 2s valkey-cli -h "$peer_fqdn" -p 6379 --no-auth-warning info replication 2>/dev/null || true)
+                if printf '%s\n' "$peer_info" | grep -q '^role:master'; then
+                  peer_master_count=$((peer_master_count + 1))
+                  peer_master="$peer_fqdn"
+                  echo "Peer reports role:master: $peer_master"
+                elif printf '%s\n' "$peer_info" | grep -q '^role:slave'; then
+                  peer_mhost=$(printf '%s\n' "$peer_info" | sed -n 's/^master_host://p' | tr -d '\r' | head -n 1)
+                  if [ -n "$peer_mhost" ]; then
+                    if [ "$peer_mhost" = "$pod_fqdn" ] || [ "$peer_mhost" = "$pod_short" ] || [ "$peer_mhost" = "$POD_IP" ]; then
+                      peer_points_to_self=true
+                    elif [ -z "$peer_reported_master" ]; then
+                      peer_reported_master="$peer_mhost"
+                    elif [ "$peer_reported_master" != "$peer_mhost" ]; then
+                      peer_replica_conflict=true
+                    fi
+                  fi
+                fi
+              done
+
+              if [ "$peer_master_count" -gt 1 ]; then
+                echo "Refusing to initialize ${POD_NAME}: ${peer_master_count} peers report role:master. Exiting to retry." >&2
+                exit 1
+              elif [ "$peer_replica_conflict" = true ]; then
+                echo "Refusing to initialize ${POD_NAME}: surviving replicas disagree on upstream primary. Exiting to retry." >&2
+                exit 1
+              elif [ "$peer_points_to_self" = true ] && [ -n "$peer_reported_master" ]; then
+                echo "Refusing to initialize ${POD_NAME}: surviving replicas disagree (self vs ${peer_reported_master}). Exiting to retry." >&2
+                exit 1
+              elif [ "$peer_master_count" -eq 1 ] && [ "$peer_points_to_self" = true ]; then
+                echo "Refusing to initialize ${POD_NAME}: peer ${peer_master} reports role:master while another replica follows ${POD_NAME}. Exiting to retry." >&2
+                exit 1
+              elif [ "$peer_master_count" -eq 1 ] && [ -n "$peer_reported_master" ] && [ "$peer_reported_master" != "$peer_master" ]; then
+                echo "Refusing to initialize ${POD_NAME}: peer ${peer_master} reports role:master while a replica follows ${peer_reported_master}. Exiting to retry." >&2
+                exit 1
+              fi
+
+              # 3c. Reconcile Sentinel answers against the live peer snapshot and durable PVC role.
               if [ "$sentinel_answered" = true ] && [ -z "$master_host" ]; then
-                if [ "$prev_conf_exists" = true ] && [ -n "$prev_replicaof_host" ]; then
+                if [ "$peer_master_count" -eq 1 ]; then
+                  echo "Refusing to start ${POD_NAME} as PRIMARY: Sentinel reported self, but peer ${peer_master} is already role:master. Exiting to retry." >&2
+                  exit 1
+                elif [ -n "$peer_reported_master" ]; then
+                  echo "Refusing to start ${POD_NAME} as PRIMARY: Sentinel reported self, but surviving replica follows ${peer_reported_master}. Exiting to retry." >&2
+                  exit 1
+                elif [ -n "$prev_replicaof_host" ] && [ "$peer_points_to_self" = false ]; then
                   echo "Ignoring Sentinel self-report on ${POD_NAME}: persisted config shows prior REPLICA of ${prev_replicaof_host}. Falling back to peer/durable recovery."
                   sentinel_answered=false
-                else
-                  peer_count="${VALKEY_PEER_SCAN_COUNT:-3}"
-                  for (( idx=0; idx<peer_count; idx++ )); do
-                    [ "$idx" = "$ordinal" ] && continue
-                    peer_fqdn="${statefulset}-${idx}.${fqdn_domain}"
-                    peer_info=$(VALKEYCLI_AUTH="$VALKEY_PASSWORD" timeout 2s valkey-cli -h "$peer_fqdn" -p 6379 --no-auth-warning info replication 2>/dev/null || true)
-                    if printf '%s\n' "$peer_info" | grep -q '^role:master'; then
-                      echo "Refusing to start ${POD_NAME} as PRIMARY: Sentinel reported self, but peer ${peer_fqdn} is already role:master. Exiting to retry." >&2
-                      exit 1
-                    fi
-                  done
                 fi
-              elif [ "$sentinel_answered" = true ] && [ -n "$master_host" ] && [ "$prev_conf_exists" = true ] && [ "$master_host" != "$prev_replicaof_host" ]; then
-                reported_info=$(VALKEYCLI_AUTH="$VALKEY_PASSWORD" timeout 2s valkey-cli -h "$master_host" -p "$master_port" --no-auth-warning info replication 2>/dev/null || true)
-                if ! printf '%s\n' "$reported_info" | grep -q '^role:master'; then
-                  echo "Ignoring uncorroborated Sentinel primary ${master_host}:${master_port} (not reachable as role:master) on ${POD_NAME}. Falling back to peer/durable recovery."
+              elif [ "$sentinel_answered" = true ]; then
+                if [ "$prev_conf_exists" = true ] && [ "$master_host" != "$prev_replicaof_host" ] && [ "$peer_master" != "$master_host" ]; then
+                  echo "Ignoring uncorroborated Sentinel primary ${master_host}:${master_port} (not observed as role:master) on ${POD_NAME}. Falling back to peer/durable recovery."
                   sentinel_answered=false
                   master_host=""
                   master_port="6379"
+                elif [ "$peer_master_count" -eq 1 ] && [ "$peer_master" != "$master_host" ]; then
+                  echo "Refusing to initialize ${POD_NAME}: Sentinel reported ${master_host}, but peer ${peer_master} reports role:master. Exiting to retry." >&2
+                  exit 1
+                elif [ "$peer_points_to_self" = true ]; then
+                  echo "Refusing to initialize ${POD_NAME}: Sentinel reported ${master_host}, but surviving replica follows ${POD_NAME}. Exiting to retry." >&2
+                  exit 1
+                elif [ -n "$peer_reported_master" ] && [ "$peer_reported_master" != "$master_host" ]; then
+                  echo "Refusing to initialize ${POD_NAME}: Sentinel reported ${master_host}, but surviving replica follows ${peer_reported_master}. Exiting to retry." >&2
+                  exit 1
                 fi
               fi
 
-              # 4. Fallback when Sentinel is unreachable: scan all Valkey peers and durable prior role,
-              #    failing closed on conflicting topology evidence.
+              # 4. Fallback when Sentinel is unreachable or discarded: use live peer snapshot and durable role.
               if [ "$sentinel_answered" = false ]; then
-                echo "Sentinel unreachable or returned no valid primary. Probing Valkey peers..."
-                peer_master_count=0
-                peer_master=""
-                peer_points_to_self=false
-                peer_points_elsewhere=false
-                peer_reported_master=""
-                peer_replica_conflict=false
-                peer_count="${VALKEY_PEER_SCAN_COUNT:-3}"
-                for (( idx=0; idx<peer_count; idx++ )); do
-                  [ "$idx" = "$ordinal" ] && continue
-                  peer_fqdn="${statefulset}-${idx}.${fqdn_domain}"
-                  peer_info=$(VALKEYCLI_AUTH="$VALKEY_PASSWORD" timeout 2s valkey-cli -h "$peer_fqdn" -p 6379 --no-auth-warning info replication 2>/dev/null || true)
-                  if printf '%s\n' "$peer_info" | grep -q '^role:master'; then
-                    peer_master_count=$((peer_master_count + 1))
-                    peer_master="$peer_fqdn"
-                    echo "Peer reports role:master: $peer_master"
-                  elif printf '%s\n' "$peer_info" | grep -q '^role:slave'; then
-                    peer_mhost=$(printf '%s\n' "$peer_info" | sed -n 's/^master_host://p' | tr -d '\r' | head -n 1)
-                    if [ -n "$peer_mhost" ]; then
-                      if [ "$peer_mhost" = "$pod_fqdn" ] || [ "$peer_mhost" = "$pod_short" ] || [ "$peer_mhost" = "$POD_IP" ]; then
-                        peer_points_to_self=true
-                      else
-                        peer_points_elsewhere=true
-                        if [ -z "$peer_reported_master" ]; then
-                          peer_reported_master="$peer_mhost"
-                        elif [ "$peer_reported_master" != "$peer_mhost" ]; then
-                          peer_replica_conflict=true
-                        fi
-                      fi
-                    fi
-                  fi
-                done
-
-                if [ "$peer_master_count" -gt 1 ]; then
-                  echo "Refusing to initialize ${POD_NAME}: ${peer_master_count} peers report role:master. Exiting to retry." >&2
-                  exit 1
-                elif [ "$peer_replica_conflict" = true ]; then
-                  echo "Refusing to initialize ${POD_NAME}: surviving replicas disagree on upstream primary. Exiting to retry." >&2
-                  exit 1
-                elif [ "$peer_master_count" -eq 1 ]; then
-                  if [ "$peer_points_to_self" = true ]; then
-                    echo "Refusing to initialize ${POD_NAME}: peer ${peer_master} reports role:master while another replica follows ${POD_NAME}. Exiting to retry." >&2
-                    exit 1
-                  elif [ "$peer_points_elsewhere" = true ] && [ "$peer_reported_master" != "$peer_master" ]; then
-                    echo "Refusing to initialize ${POD_NAME}: peer ${peer_master} reports role:master while a replica follows ${peer_reported_master}. Exiting to retry." >&2
-                    exit 1
-                  elif [ "$prev_conf_exists" = true ] && [ -z "$prev_replicaof_host" ] && [ "$peer_points_elsewhere" = false ]; then
+                if [ "$peer_master_count" -eq 1 ]; then
+                  if [ "$prev_conf_exists" = true ] && [ -z "$prev_replicaof_host" ] && [ -z "$peer_reported_master" ]; then
                     echo "Refusing to demote ${POD_NAME} to ${peer_master}: persisted config shows prior PRIMARY role and no replica corroborates ${peer_master}. Exiting to retry." >&2
                     exit 1
                   fi
                   master_host="$peer_master"
-                elif [ "$peer_points_to_self" = true ] && [ "$peer_points_elsewhere" = false ]; then
+                elif [ "$peer_points_to_self" = true ]; then
                   echo "Surviving replicas report ${POD_NAME} as their upstream primary; recovering as PRIMARY."
                   master_host=""
-                elif [ "$peer_points_elsewhere" = true ]; then
+                elif [ -n "$peer_reported_master" ]; then
                   echo "Refusing to fall back on ${POD_NAME}: Sentinel is unreachable and peer is replicating from ${peer_reported_master}. Exiting to retry." >&2
                   exit 1
                 elif [ "$prev_conf_exists" = true ]; then

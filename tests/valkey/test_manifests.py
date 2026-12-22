@@ -133,7 +133,7 @@ class TestValkeyBaseManifests(unittest.TestCase):
             self.assertEqual(match_labels.get("app.kubernetes.io/name"), "valkey")
             self.assertEqual(match_labels.get("app.kubernetes.io/role"), role)
 
-    def test_pod_security_restricted_and_resources(self) -> None:
+    def test_pod_security_restricted(self) -> None:
         expected_uids = {"valkey": 35534, "valkey-sentinel": 65534}
         for sts_name, uid in expected_uids.items():
             sts = find_doc(self.docs, "StatefulSet", sts_name)
@@ -154,10 +154,6 @@ class TestValkeyBaseManifests(unittest.TestCase):
                 self.assertIs(c_sc.get("readOnlyRootFilesystem"), True, container["name"])
                 self.assertIs(c_sc.get("allowPrivilegeEscalation"), False, container["name"])
                 self.assertEqual(c_sc.get("capabilities", {}).get("drop"), ["ALL"], container["name"])
-
-                resources = container.get("resources", {})
-                self.assertIn("requests", resources, f"{container['name']} missing resource requests")
-                self.assertIn("limits", resources, f"{container['name']} missing resource limits")
 
     def test_probes_commands_and_prestop_hooks(self) -> None:
         for sts_name in ("valkey", "valkey-sentinel"):

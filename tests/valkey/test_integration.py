@@ -65,8 +65,8 @@ def find_doc(docs: list[dict[str, Any]], kind: str, name: str) -> dict[str, Any]
     raise RuntimeError(f"Resource {kind}/{name} not found")
 
 
-def run_cmd(cmd: list[str], *, check: bool = True, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(cmd, input=input_text, capture_output=True, text=True)
+def run_cmd(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(cmd, capture_output=True, text=True)
 
     if check and proc.returncode != 0:
         raise AssertionError(
@@ -163,10 +163,16 @@ class ValkeyClusterHarness:
             self.image, "cat", f"/vol/{filename}",
         ]).stdout
 
+    def _remove_container(self, cname: str, *, check: bool = False) -> None:
+        subprocess.run([self.runtime, "kill", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if check:
+            run_cmd([self.runtime, "rm", "--force", cname])
+        else:
+            subprocess.run([self.runtime, "rm", "--force", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
     def cleanup(self) -> None:
         for cname in reversed(self.containers):
-            subprocess.run([self.runtime, "kill", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run([self.runtime, "rm", "--force", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            self._remove_container(cname, check=False)
 
         for vname in sorted(self.volumes):
             subprocess.run([self.runtime, "volume", "rm", "--force", vname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -175,8 +181,7 @@ class ValkeyClusterHarness:
 
     def force_rm(self, cname: str) -> None:
         """Immediately kill and remove a container without waiting for the default stop timeout."""
-        subprocess.run([self.runtime, "kill", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        run_cmd([self.runtime, "rm", "--force", cname])
+        self._remove_container(cname, check=True)
 
     def _cfg_vol(self, kind: str, idx: int) -> str:
         return f"vt-{self.run_id}-{kind}-{idx}-cfg"
@@ -216,7 +221,6 @@ class ValkeyClusterHarness:
         check: bool = True,
     ) -> str | subprocess.CompletedProcess[str]:
         cfg_vol, _ = self._ensure_pod_vols("valkey", idx, wipe_config=wipe_config)
-        fqdn = f"valkey-{idx}.valkey-headless.default.svc.cluster.local"
 
         proc = run_cmd([
             self.runtime, "run", "--rm", "--network", self.network,
@@ -498,7 +502,7 @@ class TestValkeyHAIntegration(unittest.TestCase):
             desc="replication from promoted primary to demoted valkey-0",
         )
 
-        # 3. In-place container restarts (no initContainer re-run; preserves /etc/valkey emptyDir)
+        # 3. In-place container restarts (no initContainer re-run; preserves /etc/valkey config volume)
         run_cmd([self.runtime, "restart", self.cluster.sent_cname(0)])
         run_cmd([self.runtime, "restart", self.cluster.valkey_cname(new_idx)])
 
@@ -519,7 +523,7 @@ class TestValkeyHAIntegration(unittest.TestCase):
 
         self.assertEqual(acl_ping.stdout.strip(), "PONG", "Workload ACL user must work after CONFIG REWRITE + restart")
 
-        # 4. Pod recreation of promoted non-0 primary (fresh /etc/valkey, new IP -> FQDN self-check)
+        # 4. Missing-config recovery of promoted non-0 primary (simulates empty /etc/valkey -> FQDN self-check)
         # Use force_rm (instant kill + rm) so Sentinel still reports new_idx as primary during init-valkey.
         self.cluster.force_rm(self.cluster.valkey_cname(new_idx))
         conf_text = self.cluster.run_init_valkey(new_idx, pod_ip="10.89.10.99", wipe_config=True)
@@ -554,7 +558,7 @@ class TestValkeyHAIntegration(unittest.TestCase):
             desc=f"only valkey-{active_idx} is role:master before valkey-0 peer probe",
         )
 
-        # 5. Pod recreation of demoted valkey-0 with unreachable Sentinel -> peer probe must prevent split-brain
+        # 5. Missing-config recovery of demoted valkey-0 with unreachable Sentinel -> peer probe must prevent split-brain
         #    (retry like Kubernetes initContainer backoff in case Sentinel is mid-failover between valkey-1 and valkey-2)
         self.cluster.force_rm(self.cluster.valkey_cname(0))
 
@@ -577,12 +581,12 @@ class TestValkeyHAIntegration(unittest.TestCase):
             desc="recreated valkey-0 replicating via peer-probe discovery",
         )
 
-        # 6. Sentinel pod recreation with new IP -> discovers active non-0 primary from peer Sentinel
+        # 6. Sentinel pod recreation -> discovers active non-0 primary from peer Sentinel
         #    and num-other-sentinels remains 2 (no stale voters)
         active_idx = self.cluster.wait_until(get_healthy_non_zero_master, timeout=25.0, desc="current non-0 primary before sentinel recreation")
         other_non_zero = 3 - active_idx
         self.cluster.force_rm(self.cluster.sent_cname(2))
-        s2_text = self.cluster.run_init_sentinel(2, pod_ip="10.89.10.98", wipe_config=True)
+        s2_text = self.cluster.run_init_sentinel(2, wipe_config=True)
         self.assertIn(
             f"sentinel monitor mymaster valkey-{active_idx}.valkey-headless",
             s2_text,
@@ -603,7 +607,7 @@ class TestValkeyHAIntegration(unittest.TestCase):
             self.cluster.force_rm(self.cluster.sent_cname(s_idx))
 
         for s_idx in range(3):
-            s_text = self.cluster.run_init_sentinel(s_idx, pod_ip=f"10.89.10.{30 + s_idx}", wipe_config=True)
+            s_text = self.cluster.run_init_sentinel(s_idx, wipe_config=True)
             self.assertIn(
                 f"sentinel monitor mymaster valkey-{active_idx}.valkey-headless",
                 s_text,
@@ -623,14 +627,46 @@ class TestValkeyHAIntegration(unittest.TestCase):
             f"All-restarted Sentinels must still report valkey-{active_idx} as primary, got {reported}",
         )
 
-        # 7b. Promoted non-0 primary recreated while Sentinel is unavailable:
-        #     - init-valkey must detect that surviving replicas report it as master_host and recover as PRIMARY (no cycle to valkey-0)
-        #     - init-sentinel when all Sentinels restart while promoted primary is down must also recover active_idx from replicas
+        # 8. Extended failover-recovery and split-brain edge cases
+        self._verify_sentinel_down_and_replica_recovery(active_idx)
+        self._verify_sentinel_first_full_cluster_restart(active_idx, other_non_zero)
+        self._verify_conflicting_primary_fail_closed(active_idx)
+
+        # 9. Missing-config valkey-0 must refuse to bootstrap as PRIMARY when Sentinel and the active
+        #    primary are unreachable while a peer replica points to that non-0 primary
+        refused = self.cluster.run_init_valkey(
+            0,
+            pod_ip="10.89.10.96",
+            sentinel_host="unreachable-sentinel",
+            wipe_config=True,
+            check=False,
+        )
+        self.assertNotEqual(
+            refused.returncode,
+            0,
+            f"valkey-0 must exit non-zero instead of booting as PRIMARY when a peer points to another primary "
+            f"(stdout={refused.stdout!r}, stderr={refused.stderr!r})",
+        )
+
+        # 10. Split-brain write protection: with no replicas connected to a standalone primary,
+        #     writes must fail with NOREPLICAS
+        self.cluster.force_rm(self.cluster.valkey_cname(other_non_zero))
+        self.cluster.run_init_valkey(0, pod_ip="10.89.10.95", sentinel_host="unreachable-sentinel", wipe_config=True)
+        self.cluster.start_valkey(0)
+        self.cluster.wait_until(
+            lambda: self.cluster.exec_valkey_cli(0, "ping", check=False).stdout.strip() == "PONG",
+            desc="isolated valkey-0 ready",
+        )
+        write_res = self.cluster.exec_valkey_cli(0, "set", "idx:split-brain", "denied", check=False)
+        self.assertIn("NOREPLICAS", write_res.stdout + write_res.stderr, "Isolated primary must reject writes with NOREPLICAS")
+
+    def _verify_sentinel_down_and_replica_recovery(self, active_idx: int) -> None:
+        """Verify missing-config recovery of a promoted non-0 primary and Sentinel when both are down."""
         for s_idx in range(3):
             self.cluster.force_rm(self.cluster.sent_cname(s_idx))
         self.cluster.force_rm(self.cluster.valkey_cname(active_idx))
 
-        s_from_replicas = self.cluster.run_init_sentinel(0, pod_ip="10.89.10.40", wipe_config=True)
+        s_from_replicas = self.cluster.run_init_sentinel(0, wipe_config=True)
         self.assertIn(
             f"sentinel monitor mymaster valkey-{active_idx}.valkey-headless",
             s_from_replicas,
@@ -651,11 +687,8 @@ class TestValkeyHAIntegration(unittest.TestCase):
             desc=f"valkey-{active_idx} recovered as PRIMARY without Sentinel",
         )
 
-        # 7c. Sentinel-first full-cluster restart after failover:
-        #     All Valkey pods and all Sentinels are down; Sentinel starts FIRST (falling back to
-        #     static ordinal 0), then all 3 Valkey pods restart with persisted /etc/valkey PVC config.
-        #     Reconciliation with durable roles must prevent promoting stale valkey-0 or demoting
-        #     the promoted primary, preserving post-failover writes.
+    def _verify_sentinel_first_full_cluster_restart(self, active_idx: int, other_non_zero: int) -> None:
+        """Verify Sentinel-first full-cluster restart preserves persisted failover roles and data."""
         self.cluster.wait_until(
             lambda: "connected_slaves:2" in self.cluster.exec_valkey_cli(active_idx, "info", "replication", check=False).stdout,
             timeout=25.0,
@@ -672,7 +705,7 @@ class TestValkeyHAIntegration(unittest.TestCase):
             self.cluster.force_rm(self.cluster.valkey_cname(v_idx))
 
         # Start Sentinel FIRST while all Valkey pods are down -> Sentinel falls back to static valkey-0
-        sent_static_text = self.cluster.run_init_sentinel(0, pod_ip="10.89.10.42", wipe_config=True)
+        sent_static_text = self.cluster.run_init_sentinel(0, wipe_config=True)
         self.assertIn(
             "sentinel monitor mymaster valkey-0.valkey-headless.default.svc.cluster.local 6379 2",
             sent_static_text,
@@ -684,10 +717,8 @@ class TestValkeyHAIntegration(unittest.TestCase):
             desc="sentinel-0 up before Valkey pods in Sentinel-first full-cluster restart",
         )
 
-        # Recreate valkey-0 FIRST (with Sentinel live and reporting valkey-0!) -> durable replica role must win
-        v0_full_restart = self.cluster.run_init_valkey(
-            0, pod_ip="10.89.10.93", wipe_config=False
-        )
+        # Recreate valkey-0 FIRST (with Sentinel live and reporting valkey-0) -> durable replica role must win
+        v0_full_restart = self.cluster.run_init_valkey(0, pod_ip="10.89.10.93", wipe_config=False)
         self.assertIn(
             f'replicaof "valkey-{active_idx}.valkey-headless.default.svc.cluster.local" 6379',
             v0_full_restart,
@@ -696,9 +727,7 @@ class TestValkeyHAIntegration(unittest.TestCase):
         self.cluster.start_valkey(0)
 
         # Recreate promoted non-0 primary (Sentinel still reports valkey-0, which is a replica, not role:master)
-        v_primary_restart = self.cluster.run_init_valkey(
-            active_idx, pod_ip="10.89.10.92", wipe_config=False
-        )
+        v_primary_restart = self.cluster.run_init_valkey(active_idx, pod_ip="10.89.10.92", wipe_config=False)
         self.assertNotIn(
             "replicaof ",
             v_primary_restart,
@@ -707,9 +736,7 @@ class TestValkeyHAIntegration(unittest.TestCase):
         self.cluster.start_valkey(active_idx)
 
         # Recreate the other replica (must still follow active_idx, not static valkey-0)
-        v_other_restart = self.cluster.run_init_valkey(
-            other_non_zero, pod_ip="10.89.10.91", wipe_config=False
-        )
+        v_other_restart = self.cluster.run_init_valkey(other_non_zero, pod_ip="10.89.10.91", wipe_config=False)
         self.assertIn(
             f'replicaof "valkey-{active_idx}.valkey-headless.default.svc.cluster.local" 6379',
             v_other_restart,
@@ -728,81 +755,49 @@ class TestValkeyHAIntegration(unittest.TestCase):
             desc="valkey-0 replicating from promoted primary after full-cluster restart",
         )
 
-        # With stale sentinel-0 STILL running and reporting static valkey-0 (now a read-only replica),
-        # a newly initialized sentinel-1 must reject that stale peer answer and discover active_idx.
-        s1_reconciled = self.cluster.run_init_sentinel(1, pod_ip="10.89.10.43", wipe_config=True)
+        # With stale sentinel-0 still running and reporting read-only valkey-0, sentinel-1 must discover active_idx
+        s1_reconciled = self.cluster.run_init_sentinel(1, wipe_config=True)
         self.assertIn(
             f"sentinel monitor mymaster valkey-{active_idx}.valkey-headless",
             s1_reconciled,
             f"init-sentinel must reject stale peer Sentinel reporting read-only valkey-0 and discover valkey-{active_idx}, got:\n{s1_reconciled}",
         )
 
-        # Remove the stale-fallback sentinel-0 before step 7d's no-sentinel peer-conflict tests
-        self.cluster.force_rm(self.cluster.sent_cname(0))
-
-        # 7d. Conflicting-primary fail-closed checks (simulated partition where stale valkey-0
-        #     still reports role:master alongside active_idx while other_non_zero follows active_idx):
-        #     - init-sentinel must fail closed rather than picking lowest-ordinal valkey-0
-        #     - init-valkey on recreated active_idx must fail closed rather than following stale valkey-0
+    def _verify_conflicting_primary_fail_closed(self, active_idx: int) -> None:
+        """Verify both init-sentinel and init-valkey fail closed under conflicting primaries with stale Sentinel."""
         self.cluster.exec_valkey_cli(0, "replicaof", "no", "one")
         self.cluster.wait_until(
             lambda: "role:master" in self.cluster.exec_valkey_cli(0, "info", "replication", check=False).stdout,
             desc="stale valkey-0 reporting role:master",
         )
-        sent_conflict = self.cluster.run_init_sentinel(0, pod_ip="10.89.10.41", wipe_config=True, check=False)
+        sent_conflict = self.cluster.run_init_sentinel(1, wipe_config=True, check=False)
         self.assertNotEqual(
             sent_conflict.returncode,
             0,
-            f"init-sentinel must fail closed when multiple Valkey peers report role:master "
+            f"init-sentinel must fail closed when multiple Valkey peers report role:master even with stale peer Sentinel reachable "
             f"(stdout={sent_conflict.stdout!r}, stderr={sent_conflict.stderr!r})",
         )
 
         self.cluster.force_rm(self.cluster.valkey_cname(active_idx))
-        valkey_conflict = self.cluster.run_init_valkey(
-            active_idx,
-            pod_ip="10.89.10.90",
-            sentinel_host="unreachable-sentinel",
-            wipe_config=False,
-            check=False,
-        )
+        valkey_conflict = self.cluster.run_init_valkey(active_idx, pod_ip="10.89.10.90", wipe_config=False, check=False)
         self.assertNotEqual(
             valkey_conflict.returncode,
             0,
-            f"init-valkey on promoted primary must fail closed when stale valkey-0 reports role:master "
+            f"init-valkey on promoted primary must fail closed when stale Sentinel reports valkey-0 (role:master) "
             f"while peer replica follows valkey-{active_idx} "
             f"(stdout={valkey_conflict.stdout!r}, stderr={valkey_conflict.stderr!r})",
         )
 
-        # 8. init-valkey on valkey-0 must refuse to bootstrap as PRIMARY when Sentinel and the active
-        #    primary are unreachable while a peer replica points to that non-0 primary
         self.cluster.force_rm(self.cluster.valkey_cname(0))
-
-        refused = self.cluster.run_init_valkey(
-            0,
-            pod_ip="10.89.10.96",
-            sentinel_host="unreachable-sentinel",
-            wipe_config=True,
-            check=False,
-        )
+        v0_stale_sent_refused = self.cluster.run_init_valkey(0, pod_ip="10.89.10.89", wipe_config=True, check=False)
         self.assertNotEqual(
-            refused.returncode,
+            v0_stale_sent_refused.returncode,
             0,
-            f"valkey-0 must exit non-zero instead of booting as PRIMARY when a peer points to another primary "
-            f"(stdout={refused.stdout!r}, stderr={refused.stderr!r})",
+            f"init-valkey on valkey-0 must fail closed when stale Sentinel reports self while peer replica follows valkey-{active_idx} "
+            f"(stdout={v0_stale_sent_refused.stdout!r}, stderr={v0_stale_sent_refused.stderr!r})",
         )
 
-        # 9. Split-brain write protection: with no replicas connected to a standalone primary,
-        #    writes must fail with NOREPLICAS
-        other_replica = 3 - active_idx  # the remaining non-0 replica (1 or 2)
-        self.cluster.force_rm(self.cluster.valkey_cname(other_replica))
-        self.cluster.run_init_valkey(0, pod_ip="10.89.10.95", sentinel_host="unreachable-sentinel", wipe_config=True)
-        self.cluster.start_valkey(0)
-        self.cluster.wait_until(
-            lambda: self.cluster.exec_valkey_cli(0, "ping", check=False).stdout.strip() == "PONG",
-            desc="isolated valkey-0 ready",
-        )
-        write_res = self.cluster.exec_valkey_cli(0, "set", "idx:split-brain", "denied", check=False)
-        self.assertIn("NOREPLICAS", write_res.stdout + write_res.stderr, "Isolated primary must reject writes with NOREPLICAS")
+        self.cluster.force_rm(self.cluster.sent_cname(0))
 
 
 class TestValkeySentinelAuthIntegration(unittest.TestCase):
