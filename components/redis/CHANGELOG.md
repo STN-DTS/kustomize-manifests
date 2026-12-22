@@ -7,6 +7,8 @@ Releases follow the repository tagging convention:
 
 ## [Unreleased]
 
+## [redis-8.12.2.001] - 2026-12-22
+
 ### Fixed
 - Disabled `off-cpu-tracking` in `components/redis/config/sentinel.conf` to stop
   benign `Event loop cycle off-CPU (blocked)` warning floods caused by
@@ -106,7 +108,8 @@ Releases follow the repository tagging convention:
   component (`components/redis/`) and development overlay
   (`examples/redis/overlays/dev/`).
 
-[Unreleased]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.2.000...HEAD
+[Unreleased]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.2.001...HEAD
+[redis-8.12.2.001]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.2.000...redis-8.12.2.001
 [redis-8.12.2.000]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.0.002...redis-8.12.2.000
 [redis-8.12.0.002]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.0.001...redis-8.12.0.002
 [redis-8.12.0.001]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.0.000...redis-8.12.0.001
