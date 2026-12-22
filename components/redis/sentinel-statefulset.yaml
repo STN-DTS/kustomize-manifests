@@ -105,6 +105,17 @@ spec:
                 printf '%s' "$s"
               }
 
+              validate_no_newlines() {
+                local name="$1" val="$2"
+                if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]]; then
+                  echo "Error: ${name} must not contain CR or LF characters." >&2
+                  exit 1
+                fi
+              }
+
+              validate_no_newlines "REDIS_PASSWORD" "$REDIS_PASSWORD"
+              validate_no_newlines "SENTINEL_PASSWORD" "${SENTINEL_PASSWORD:-}"
+
               ordinal="${POD_NAME##*-}"
               sent_sts="${POD_NAME%-${ordinal}}"
               detected_fqdn=$(hostname -f 2>/dev/null || true)
@@ -147,15 +158,75 @@ spec:
                 static_host=$(expand_short_host "$static_host")
               fi
 
-              # 1. Discover current primary from peer Sentinels before falling back to static config.
+              # 1. Scan all Redis peers first to build a conflict-checked live topology snapshot.
+              #    Always fail closed on conflicting primaries or disagreeing replica upstreams so
+              #    a stale peer Sentinel can never bypass live topology conflict detection.
+              live_host=""
+              live_port=""
+              if [ -n "$static_host" ]; then
+                redis_pod="${static_host%%.*}"
+                redis_rest="${static_host#*.}"
+                if [[ "$redis_pod" =~ -[0-9]+$ ]] && [ "$redis_rest" != "$static_host" ]; then
+                  redis_sts="${redis_pod%-*}"
+                  redis_peer_count="${REDIS_PEER_SCAN_COUNT:-3}"
+                  master_count=0
+                  found_master_host=""
+                  replica_reported_host=""
+                  replica_reported_port=""
+                  replica_conflict=false
+                  for (( idx=0; idx<redis_peer_count; idx++ )); do
+                    peer_redis="${redis_sts}-${idx}.${redis_rest}"
+                    peer_info=$(REDISCLI_AUTH="$REDIS_PASSWORD" timeout 2s redis-cli -h "$peer_redis" -p "$static_port" --no-auth-warning info replication 2>/dev/null || true)
+                    if printf '%s\n' "$peer_info" | grep -q '^role:master'; then
+                      master_count=$((master_count + 1))
+                      found_master_host="$peer_redis"
+                    elif printf '%s\n' "$peer_info" | grep -q '^role:slave'; then
+                      peer_mhost=$(printf '%s\n' "$peer_info" | sed -n 's/^master_host://p' | tr -d '\r' | head -n 1)
+                      peer_mport=$(printf '%s\n' "$peer_info" | sed -n 's/^master_port://p' | tr -d '\r' | head -n 1)
+                      if [ -n "$peer_mhost" ] && [[ ! "$peer_mhost" =~ [[:space:]] ]] && [[ "$peer_mport" =~ ^[0-9]+$ ]] && [ "$peer_mport" -ge 1 ] && [ "$peer_mport" -le 65535 ]; then
+                        peer_mhost=$(expand_short_host "$peer_mhost")
+                        if [ -z "$replica_reported_host" ]; then
+                          replica_reported_host="$peer_mhost"
+                          replica_reported_port="$peer_mport"
+                        elif [ "$replica_reported_host" != "$peer_mhost" ] || [ "$replica_reported_port" != "$peer_mport" ]; then
+                          replica_conflict=true
+                        fi
+                      fi
+                    fi
+                  done
+
+                  if [ "$master_count" -gt 1 ]; then
+                    echo "Refusing to initialize Sentinel: ${master_count} Redis peers report role:master. Exiting to retry." >&2
+                    exit 1
+                  elif [ "$replica_conflict" = true ]; then
+                    echo "Refusing to initialize Sentinel: surviving replicas disagree on upstream primary. Exiting to retry." >&2
+                    exit 1
+                  elif [ "$master_count" -eq 1 ]; then
+                    if [ -n "$replica_reported_host" ] && { [ "$replica_reported_host" != "$found_master_host" ] || [ "$replica_reported_port" != "$static_port" ]; }; then
+                      echo "Refusing to initialize Sentinel: peer ${found_master_host} reports role:master but replicas follow ${replica_reported_host}:${replica_reported_port}. Exiting to retry." >&2
+                      exit 1
+                    fi
+                    live_host="$found_master_host"
+                    live_port="$static_port"
+                    echo "Discovered active primary via Redis peer probe: ${live_host}:${live_port}"
+                  elif [ -n "$replica_reported_host" ]; then
+                    live_host="$replica_reported_host"
+                    live_port="$replica_reported_port"
+                    echo "Discovered primary from surviving replicas: ${live_host}:${live_port}"
+                  fi
+                fi
+              fi
+
+              # 2. Query peer Sentinels and reconcile against the live Redis snapshot.
+              #    Accept a peer Sentinel answer only when it agrees with live Redis topology
+              #    (or when no Redis pods are reachable yet).
               discovered_host=""
-              discovered_port="$static_port"
+              discovered_port=""
               sent_peer_count="${SENTINEL_PEER_SCAN_COUNT:-3}"
               if [[ "$ordinal" =~ ^[0-9]+$ ]]; then
                 for (( idx=0; idx<sent_peer_count; idx++ )); do
                   [ "$idx" = "$ordinal" ] && continue
                   peer_sent="${sent_sts}-${idx}.${sent_domain}"
-                  peer_info=""
                   if [ -n "${SENTINEL_PASSWORD:-}" ]; then
                     peer_info=$(REDISCLI_AUTH="$SENTINEL_PASSWORD" timeout 2s redis-cli -h "$peer_sent" -p 26379 --no-auth-warning --raw sentinel get-master-addr-by-name "$master_name" 2>/dev/null || true)
                   else
@@ -163,42 +234,23 @@ spec:
                   fi
                   reported_host=$(printf '%s\n' "$peer_info" | sed -n '1p')
                   reported_port=$(printf '%s\n' "$peer_info" | sed -n '2p')
-                  if [ -n "$reported_host" ] && [[ ! "$reported_host" =~ [[:space:]] ]] && [[ "$reported_port" =~ ^[0-9]+$ ]]; then
-                    discovered_host=$(expand_short_host "$reported_host")
-                    discovered_port="$reported_port"
-                    echo "Discovered primary via peer Sentinel (${peer_sent}): ${discovered_host}:${discovered_port}"
-                    break
+                  if [ -n "$reported_host" ] && [[ ! "$reported_host" =~ [[:space:]] ]] && [[ "$reported_port" =~ ^[0-9]+$ ]] && [ "$reported_port" -ge 1 ] && [ "$reported_port" -le 65535 ]; then
+                    candidate_host=$(expand_short_host "$reported_host")
+                    candidate_port="$reported_port"
+                    if [ -z "$live_host" ] || { [ "$candidate_host" = "$live_host" ] && [ "$candidate_port" = "$live_port" ]; }; then
+                      discovered_host="$candidate_host"
+                      discovered_port="$candidate_port"
+                      echo "Discovered primary via peer Sentinel (${peer_sent}): ${discovered_host}:${discovered_port}"
+                      break
+                    else
+                      echo "Ignoring stale peer Sentinel (${peer_sent}) target ${candidate_host}:${candidate_port}: live Redis topology points to ${live_host}:${live_port}."
+                    fi
                   fi
                 done
               fi
 
-              # 2. If no peer Sentinel answered (e.g. full Sentinel restart), probe Redis pods directly.
-              if [ -z "$discovered_host" ] && [ -n "$static_host" ]; then
-                redis_pod="${static_host%%.*}"
-                redis_rest="${static_host#*.}"
-                if [[ "$redis_pod" =~ -[0-9]+$ ]] && [ "$redis_rest" != "$static_host" ]; then
-                  redis_sts="${redis_pod%-*}"
-                  if [[ "$redis_rest" == *.* ]]; then
-                    redis_domain="$redis_rest"
-                  else
-                    redis_domain="${redis_rest}.${cluster_suffix}"
-                  fi
-                  redis_peer_count="${REDIS_PEER_SCAN_COUNT:-3}"
-                  for (( idx=0; idx<redis_peer_count; idx++ )); do
-                    peer_redis="${redis_sts}-${idx}.${redis_domain}"
-                    peer_info=$(REDISCLI_AUTH="$REDIS_PASSWORD" timeout 2s redis-cli -h "$peer_redis" -p "$static_port" --no-auth-warning info replication 2>/dev/null || true)
-                    if printf '%s\n' "$peer_info" | grep -q '^role:master'; then
-                      discovered_host="$peer_redis"
-                      discovered_port="$static_port"
-                      echo "Discovered active primary via Redis peer probe: ${discovered_host}:${discovered_port}"
-                      break
-                    fi
-                  done
-                fi
-              fi
-
-              target_host="${discovered_host:-$static_host}"
-              target_port="${discovered_port:-$static_port}"
+              target_host="${discovered_host:-${live_host:-$static_host}}"
+              target_port="${discovered_port:-${live_port:-$static_port}}"
 
               escaped_redis_pass=$(escape_redis_str "$REDIS_PASSWORD")
 

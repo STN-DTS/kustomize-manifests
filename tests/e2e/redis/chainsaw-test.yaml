@@ -91,9 +91,21 @@ spec:
                 exit 1
               fi
 
-              # 3. Write on primary and read back from both replicas
+              # 3. Write on primary and read back from both replicas (retry briefly in case
+              #    min-replicas-to-write lag check is still settling right after connect)
               TEST_VAL="chainsaw-e2e-ok"
-              kubectl exec -n "$NAMESPACE" redis-dev-0 -c redis -- env REDISCLI_AUTH="$REDIS_PASS" redis-cli --no-auth-warning SET e2e:key "$TEST_VAL" | grep -qx "OK"
+              SET_OUT=""
+              for i in $(seq 1 15); do
+                SET_OUT=$(kubectl exec -n "$NAMESPACE" redis-dev-0 -c redis -- env REDISCLI_AUTH="$REDIS_PASS" redis-cli --no-auth-warning SET e2e:key "$TEST_VAL" 2>&1 || true)
+                if [ "$SET_OUT" = "OK" ]; then
+                  break
+                fi
+                sleep 1
+              done
+              if [ "$SET_OUT" != "OK" ]; then
+                echo "Expected 'OK' from primary SET e2e:key, got: '$SET_OUT'" >&2
+                exit 1
+              fi
 
               for replica in redis-dev-1 redis-dev-2; do
                 for i in $(seq 1 15); do
