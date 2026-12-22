@@ -197,6 +197,8 @@ spec:
                     valkey_domain="${valkey_rest}.${cluster_suffix}"
                   fi
                   valkey_peer_count="${VALKEY_PEER_SCAN_COUNT:-3}"
+                  master_count=0
+                  found_master_host=""
                   replica_reported_host=""
                   replica_reported_port=""
                   replica_conflict=false
@@ -204,10 +206,8 @@ spec:
                     peer_valkey="${valkey_sts}-${idx}.${valkey_domain}"
                     peer_info=$(VALKEYCLI_AUTH="$VALKEY_PASSWORD" timeout 2s valkey-cli -h "$peer_valkey" -p "$static_port" --no-auth-warning info replication 2>/dev/null || true)
                     if printf '%s\n' "$peer_info" | grep -q '^role:master'; then
-                      discovered_host="$peer_valkey"
-                      discovered_port="$static_port"
-                      echo "Discovered active primary via Valkey peer probe: ${discovered_host}:${discovered_port}"
-                      break
+                      master_count=$((master_count + 1))
+                      found_master_host="$peer_valkey"
                     elif printf '%s\n' "$peer_info" | grep -q '^role:slave'; then
                       peer_mhost=$(printf '%s\n' "$peer_info" | sed -n 's/^master_host://p' | tr -d '\r' | head -n 1)
                       peer_mport=$(printf '%s\n' "$peer_info" | sed -n 's/^master_port://p' | tr -d '\r' | head -n 1)
@@ -223,15 +223,24 @@ spec:
                     fi
                   done
 
-                  if [ -z "$discovered_host" ]; then
-                    if [ "$replica_conflict" = true ]; then
-                      echo "Refusing to initialize Sentinel: surviving replicas disagree on upstream primary. Exiting to retry." >&2
+                  if [ "$master_count" -gt 1 ]; then
+                    echo "Refusing to initialize Sentinel: ${master_count} Valkey peers report role:master. Exiting to retry." >&2
+                    exit 1
+                  elif [ "$replica_conflict" = true ]; then
+                    echo "Refusing to initialize Sentinel: surviving replicas disagree on upstream primary. Exiting to retry." >&2
+                    exit 1
+                  elif [ "$master_count" -eq 1 ]; then
+                    if [ -n "$replica_reported_host" ] && { [ "$replica_reported_host" != "$found_master_host" ] || [ "$replica_reported_port" != "$static_port" ]; }; then
+                      echo "Refusing to initialize Sentinel: peer ${found_master_host} reports role:master but replicas follow ${replica_reported_host}:${replica_reported_port}. Exiting to retry." >&2
                       exit 1
-                    elif [ -n "$replica_reported_host" ]; then
-                      discovered_host="$replica_reported_host"
-                      discovered_port="$replica_reported_port"
-                      echo "Discovered primary from surviving replicas: ${discovered_host}:${discovered_port}"
                     fi
+                    discovered_host="$found_master_host"
+                    discovered_port="$static_port"
+                    echo "Discovered active primary via Valkey peer probe: ${discovered_host}:${discovered_port}"
+                  elif [ -n "$replica_reported_host" ]; then
+                    discovered_host="$replica_reported_host"
+                    discovered_port="$replica_reported_port"
+                    echo "Discovered primary from surviving replicas: ${discovered_host}:${discovered_port}"
                   fi
                 fi
               fi

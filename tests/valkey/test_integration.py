@@ -267,11 +267,17 @@ class ValkeyClusterHarness:
 
         return cname
 
-    def run_init_sentinel(self, idx: int, *, pod_ip: str = "10.89.0.20", wipe_config: bool = False) -> str:
+    def run_init_sentinel(
+        self,
+        idx: int,
+        *,
+        pod_ip: str = "10.89.0.20",
+        wipe_config: bool = False,
+        check: bool = True,
+    ) -> str | subprocess.CompletedProcess[str]:
         cfg_vol, _ = self._ensure_pod_vols("sentinel", idx, wipe_config=wipe_config)
-        fqdn = f"valkey-sentinel-{idx}.valkey-sentinel-headless.default.svc.cluster.local"
 
-        run_cmd([
+        proc = run_cmd([
             self.runtime, "run", "--rm", "--network", self.network,
             "--hostname", f"valkey-sentinel-{idx}",
             "--read-only", "--user", self.sent_uid, "--entrypoint", "",
@@ -287,7 +293,10 @@ class ValkeyClusterHarness:
             "--volume", vol_opt(str(self.cfg_src / "sentinel.conf"), "/mnt/sentinel.conf", ro=True, runtime=self.runtime),
             "--volume", vol_opt(str(self.cfg_src / "sentinel-custom.conf"), "/mnt/sentinel-custom.conf", ro=True, runtime=self.runtime),
             self.image, "bash", "-c", self.init_sent_script,
-        ])
+        ], check=check)
+
+        if not check:
+            return proc
 
         return self._read_volume_file(cfg_vol, self.sent_uid, "sentinel.conf")
 
@@ -546,11 +555,18 @@ class TestValkeyHAIntegration(unittest.TestCase):
         )
 
         # 5. Pod recreation of demoted valkey-0 with unreachable Sentinel -> peer probe must prevent split-brain
+        #    (retry like Kubernetes initContainer backoff in case Sentinel is mid-failover between valkey-1 and valkey-2)
         self.cluster.force_rm(self.cluster.valkey_cname(0))
 
-        v0_text = self.cluster.run_init_valkey(
-            0, pod_ip="10.89.10.97", sentinel_host="unreachable-sentinel", wipe_config=True
-        )
+        def init_v0_peer_probe() -> str | None:
+            proc = self.cluster.run_init_valkey(
+                0, pod_ip="10.89.10.97", sentinel_host="unreachable-sentinel", wipe_config=True, check=False
+            )
+            if proc.returncode == 0:
+                return self.cluster._read_volume_file(self.cluster._cfg_vol("valkey", 0), self.cluster.valkey_uid, "valkey.conf")
+            return None
+
+        v0_text = self.cluster.wait_until(init_v0_peer_probe, timeout=25.0, desc="valkey-0 peer-probe init")
         self.assertTrue(
             any(f'replicaof "valkey-{i}.valkey-headless.default.svc.cluster.local" 6379' in v0_text for i in (1, 2)),
             f"valkey-0 peer probe must find an active non-0 primary, got:\n{v0_text}",
@@ -688,10 +704,42 @@ class TestValkeyHAIntegration(unittest.TestCase):
             desc="valkey-0 replicating from promoted primary after full-cluster restart",
         )
 
+        # 7d. Conflicting-primary fail-closed checks (simulated partition where stale valkey-0
+        #     still reports role:master alongside active_idx while other_non_zero follows active_idx):
+        #     - init-sentinel must fail closed rather than picking lowest-ordinal valkey-0
+        #     - init-valkey on recreated active_idx must fail closed rather than following stale valkey-0
+        self.cluster.exec_valkey_cli(0, "replicaof", "no", "one")
+        self.cluster.wait_until(
+            lambda: "role:master" in self.cluster.exec_valkey_cli(0, "info", "replication", check=False).stdout,
+            desc="stale valkey-0 reporting role:master",
+        )
+        sent_conflict = self.cluster.run_init_sentinel(0, pod_ip="10.89.10.41", wipe_config=True, check=False)
+        self.assertNotEqual(
+            sent_conflict.returncode,
+            0,
+            f"init-sentinel must fail closed when multiple Valkey peers report role:master "
+            f"(stdout={sent_conflict.stdout!r}, stderr={sent_conflict.stderr!r})",
+        )
+
+        self.cluster.force_rm(self.cluster.valkey_cname(active_idx))
+        valkey_conflict = self.cluster.run_init_valkey(
+            active_idx,
+            pod_ip="10.89.10.90",
+            sentinel_host="unreachable-sentinel",
+            wipe_config=False,
+            check=False,
+        )
+        self.assertNotEqual(
+            valkey_conflict.returncode,
+            0,
+            f"init-valkey on promoted primary must fail closed when stale valkey-0 reports role:master "
+            f"while peer replica follows valkey-{active_idx} "
+            f"(stdout={valkey_conflict.stdout!r}, stderr={valkey_conflict.stderr!r})",
+        )
+
         # 8. init-valkey on valkey-0 must refuse to bootstrap as PRIMARY when Sentinel and the active
         #    primary are unreachable while a peer replica points to that non-0 primary
         self.cluster.force_rm(self.cluster.valkey_cname(0))
-        self.cluster.force_rm(self.cluster.valkey_cname(active_idx))
 
         refused = self.cluster.run_init_valkey(
             0,
