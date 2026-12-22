@@ -221,6 +221,17 @@ class TestValkeyBaseManifests(unittest.TestCase):
         valkey_pod = valkey_sts["spec"]["template"]["spec"]
         vol_names = {v["name"] for v in valkey_pod["volumes"]}
         self.assertNotIn("valkey-secret", vol_names, "Unused valkey-secret volume should not exist")
+        self.assertNotIn("config", vol_names, "Valkey config should be backed by durable data PVC subPath, not emptyDir")
+
+        init_mounts = {m["mountPath"]: m for m in valkey_pod["initContainers"][0]["volumeMounts"]}
+        self.assertEqual(init_mounts["/etc/valkey"]["name"], "data")
+        self.assertEqual(init_mounts["/etc/valkey"]["subPath"], "config")
+
+        main_mounts = {m["mountPath"]: m for m in valkey_pod["containers"][0]["volumeMounts"]}
+        self.assertEqual(main_mounts["/data"]["name"], "data")
+        self.assertEqual(main_mounts["/data"]["subPath"], "data")
+        self.assertEqual(main_mounts["/etc/valkey"]["name"], "data")
+        self.assertEqual(main_mounts["/etc/valkey"]["subPath"], "config")
 
         init_valkey = valkey_pod["initContainers"][0]
         init_valkey_env = env_map(init_valkey)

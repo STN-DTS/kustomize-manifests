@@ -184,6 +184,8 @@ spec:
               fi
 
               # 2. If no peer Sentinel answered (e.g. full Sentinel restart), probe Valkey pods directly.
+              #    Prefer an active role:master; if the primary is down, recover the agreed-upon
+              #    master_host/master_port reported by surviving replicas rather than falling back to ordinal 0.
               if [ -z "$discovered_host" ] && [ -n "$static_host" ]; then
                 valkey_pod="${static_host%%.*}"
                 valkey_rest="${static_host#*.}"
@@ -195,6 +197,9 @@ spec:
                     valkey_domain="${valkey_rest}.${cluster_suffix}"
                   fi
                   valkey_peer_count="${VALKEY_PEER_SCAN_COUNT:-3}"
+                  replica_reported_host=""
+                  replica_reported_port=""
+                  replica_conflict=false
                   for (( idx=0; idx<valkey_peer_count; idx++ )); do
                     peer_valkey="${valkey_sts}-${idx}.${valkey_domain}"
                     peer_info=$(VALKEYCLI_AUTH="$VALKEY_PASSWORD" timeout 2s valkey-cli -h "$peer_valkey" -p "$static_port" --no-auth-warning info replication 2>/dev/null || true)
@@ -203,8 +208,31 @@ spec:
                       discovered_port="$static_port"
                       echo "Discovered active primary via Valkey peer probe: ${discovered_host}:${discovered_port}"
                       break
+                    elif printf '%s\n' "$peer_info" | grep -q '^role:slave'; then
+                      peer_mhost=$(printf '%s\n' "$peer_info" | sed -n 's/^master_host://p' | tr -d '\r' | head -n 1)
+                      peer_mport=$(printf '%s\n' "$peer_info" | sed -n 's/^master_port://p' | tr -d '\r' | head -n 1)
+                      if [ -n "$peer_mhost" ] && [[ ! "$peer_mhost" =~ [[:space:]] ]] && [[ "$peer_mport" =~ ^[0-9]+$ ]] && [ "$peer_mport" -ge 1 ] && [ "$peer_mport" -le 65535 ]; then
+                        peer_mhost=$(expand_short_host "$peer_mhost")
+                        if [ -z "$replica_reported_host" ]; then
+                          replica_reported_host="$peer_mhost"
+                          replica_reported_port="$peer_mport"
+                        elif [ "$replica_reported_host" != "$peer_mhost" ] || [ "$replica_reported_port" != "$peer_mport" ]; then
+                          replica_conflict=true
+                        fi
+                      fi
                     fi
                   done
+
+                  if [ -z "$discovered_host" ]; then
+                    if [ "$replica_conflict" = true ]; then
+                      echo "Refusing to initialize Sentinel: surviving replicas disagree on upstream primary. Exiting to retry." >&2
+                      exit 1
+                    elif [ -n "$replica_reported_host" ]; then
+                      discovered_host="$replica_reported_host"
+                      discovered_port="$replica_reported_port"
+                      echo "Discovered primary from surviving replicas: ${discovered_host}:${discovered_port}"
+                    fi
+                  fi
                 fi
               fi
 

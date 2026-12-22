@@ -16,7 +16,6 @@ import os
 import pathlib
 import shutil
 import subprocess
-import tempfile
 import time
 import unittest
 import uuid
@@ -66,8 +65,8 @@ def find_doc(docs: list[dict[str, Any]], kind: str, name: str) -> dict[str, Any]
     raise RuntimeError(f"Resource {kind}/{name} not found")
 
 
-def run_cmd(cmd: list[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+def run_cmd(cmd: list[str], *, check: bool = True, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
+    proc = subprocess.run(cmd, input=input_text, capture_output=True, text=True)
 
     if check and proc.returncode != 0:
         raise AssertionError(
@@ -98,8 +97,8 @@ class ValkeyClusterHarness:
         self.sentinel_pass = sentinel_pass
         self.run_id = uuid.uuid4().hex[:8]
         self.network = f"valkey-kustomize-test-{self.run_id}"
-        self.tmpdir = pathlib.Path(tempfile.mkdtemp(prefix=f"valkey-test-{self.run_id}-"))
         self.containers: list[str] = []
+        self.volumes: set[str] = set()
 
         valkey_sts = find_doc(docs, "StatefulSet", "valkey")
         sent_sts = find_doc(docs, "StatefulSet", "valkey-sentinel")
@@ -120,61 +119,85 @@ class ValkeyClusterHarness:
         self.sent_ready_cmd: str = sent_pod["containers"][0]["readinessProbe"]["exec"]["command"][2]
 
         self.cfg_src = BASE_DIR / "config"
-        self.acl_dir = self.tmpdir / "acl"
-        self.acl_dir.mkdir()
+        self.acl_vol = f"vt-{self.run_id}-acl"
 
-        acl_file = self.acl_dir / "users-dev.conf"
-        acl_file.write_text(
+        run_cmd([self.runtime, "network", "create", self.network])
+        self._create_volume(self.acl_vol, self.valkey_uid)
+        acl_content = (
             "# Comment line to verify init-valkey strips comments from aclfile\n\n"
             f"user {WORKLOAD_USER} on >{WORKLOAD_PASS} ~idx:* +@read +ping\n"
         )
+        run_cmd([
+            self.runtime, "run", "--rm", "--user", "0:0", "--entrypoint", "",
+            "--env", f"ACL_CONTENT={acl_content}",
+            "--volume", f"{self.acl_vol}:/acl",
+            self.image, "sh", "-c",
+            f'printf "%s" "$ACL_CONTENT" > /acl/users-dev.conf && chown {self.valkey_uid} /acl /acl/users-dev.conf && chmod 0700 /acl && chmod 0600 /acl/users-dev.conf',
+        ])
 
-        os.chmod(acl_file, 0o644)
+    def _create_volume(self, name: str, uid_gid: str) -> None:
+        if name in self.volumes:
+            return
+        run_cmd([self.runtime, "volume", "create", name])
+        self.volumes.add(name)
+        run_cmd([
+            self.runtime, "run", "--rm", "--user", "0:0", "--entrypoint", "",
+            "--volume", f"{name}:/target",
+            self.image, "sh", "-c", f"chown {uid_gid} /target && chmod 0700 /target",
+        ])
 
-        run_cmd([self.runtime, "network", "create", self.network])
+    def _reset_volume(self, name: str, uid_gid: str) -> None:
+        if name in self.volumes:
+            run_cmd([
+                self.runtime, "run", "--rm", "--user", "0:0", "--entrypoint", "",
+                "--volume", f"{name}:/target",
+                self.image, "sh", "-c", f"rm -rf /target/* /target/.[!.]* /target/..?* && chown {uid_gid} /target && chmod 0700 /target",
+            ])
+        else:
+            self._create_volume(name, uid_gid)
+
+    def _read_volume_file(self, name: str, uid_gid: str, filename: str) -> str:
+        return run_cmd([
+            self.runtime, "run", "--rm", "--user", uid_gid, "--entrypoint", "",
+            "--volume", f"{name}:/vol:ro",
+            self.image, "cat", f"/vol/{filename}",
+        ]).stdout
 
     def cleanup(self) -> None:
         for cname in reversed(self.containers):
             subprocess.run([self.runtime, "kill", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             subprocess.run([self.runtime, "rm", "--force", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
+        for vname in sorted(self.volumes):
+            subprocess.run([self.runtime, "volume", "rm", "--force", vname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
         subprocess.run([self.runtime, "network", "rm", "--force", self.network], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        shutil.rmtree(self.tmpdir, ignore_errors=True)
 
     def force_rm(self, cname: str) -> None:
         """Immediately kill and remove a container without waiting for the default stop timeout."""
         subprocess.run([self.runtime, "kill", cname], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         run_cmd([self.runtime, "rm", "--force", cname])
 
-    def _ensure_pod_dirs(self, kind: str, idx: int, *, wipe_config: bool = False) -> pathlib.Path:
-        pod_dir = self.tmpdir / f"{kind}-{idx}"
-        cfg_dir = pod_dir / "config"
+    def _cfg_vol(self, kind: str, idx: int) -> str:
+        return f"vt-{self.run_id}-{kind}-{idx}-cfg"
 
-        if wipe_config and cfg_dir.exists():
-            shutil.rmtree(cfg_dir)
+    def _data_vol(self, idx: int) -> str:
+        return f"vt-{self.run_id}-valkey-{idx}-data"
 
-        cfg_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(cfg_dir, 0o777)
+    def _ensure_pod_vols(self, kind: str, idx: int, *, wipe_config: bool = False) -> tuple[str, str | None]:
+        uid_gid = self.valkey_uid if kind == "valkey" else self.sent_uid
+        cfg_vol = self._cfg_vol(kind, idx)
+        if wipe_config:
+            self._reset_volume(cfg_vol, uid_gid)
+        else:
+            self._create_volume(cfg_vol, uid_gid)
 
+        data_vol: str | None = None
         if kind == "valkey":
-            data_dir = pod_dir / "data"
-            data_dir.mkdir(parents=True, exist_ok=True)
-            os.chmod(data_dir, 0o777)
+            data_vol = self._data_vol(idx)
+            self._create_volume(data_vol, uid_gid)
 
-        return pod_dir
-
-    def _make_hosts(self, short_name: str, fqdn: str, ip: str) -> pathlib.Path:
-        hosts_path = self.tmpdir / f"hosts-{short_name}-{uuid.uuid4().hex[:6]}"
-        hosts_path.write_text(f"127.0.0.1 localhost\n{ip} {fqdn} {short_name}\n")
-        os.chmod(hosts_path, 0o644)
-
-        return hosts_path
-
-    def _hosts_flag(self, hosts_path: pathlib.Path) -> list[str]:
-        if self.runtime == "podman":
-            return ["--hosts-file", str(hosts_path)]
-
-        return ["--volume", vol_opt(str(hosts_path), "/etc/hosts", ro=True, runtime=self.runtime)]
+        return cfg_vol, data_vol
 
     def valkey_cname(self, idx: int) -> str:
         return f"vt-{self.run_id}-valkey-{idx}"
@@ -191,15 +214,13 @@ class ValkeyClusterHarness:
         valkey_pass: str = VALKEY_PASS,
         wipe_config: bool = False,
         check: bool = True,
-    ) -> pathlib.Path | subprocess.CompletedProcess[str]:
-        pod_dir = self._ensure_pod_dirs("valkey", idx, wipe_config=wipe_config)
+    ) -> str | subprocess.CompletedProcess[str]:
+        cfg_vol, _ = self._ensure_pod_vols("valkey", idx, wipe_config=wipe_config)
         fqdn = f"valkey-{idx}.valkey-headless.default.svc.cluster.local"
-        hosts = self._make_hosts(f"valkey-{idx}", fqdn, pod_ip)
 
         proc = run_cmd([
             self.runtime, "run", "--rm", "--network", self.network,
             "--hostname", f"valkey-{idx}",
-            *self._hosts_flag(hosts),
             "--read-only", "--user", self.valkey_uid, "--entrypoint", "",
             "--env", f"POD_NAME=valkey-{idx}",
             "--env", "POD_NAMESPACE=default",
@@ -210,20 +231,20 @@ class ValkeyClusterHarness:
             "--env", "VALKEY_HEADLESS_SERVICE=valkey-headless",
             "--env", "VALKEY_ACL_DIR=/etc/valkey-acl",
             "--env", "VALKEY_PEER_SCAN_COUNT=3",
-            "--volume", vol_opt(str(pod_dir / "config"), "/etc/valkey", runtime=self.runtime),
+            "--volume", f"{cfg_vol}:/etc/valkey",
             "--volume", vol_opt(str(self.cfg_src / "valkey.conf"), "/mnt/valkey.conf", ro=True, runtime=self.runtime),
             "--volume", vol_opt(str(self.cfg_src / "valkey-custom.conf"), "/mnt/valkey-custom.conf", ro=True, runtime=self.runtime),
-            "--volume", vol_opt(str(self.acl_dir), "/etc/valkey-acl", ro=True, runtime=self.runtime),
+            "--volume", f"{self.acl_vol}:/etc/valkey-acl:ro",
             self.image, "bash", "-c", self.init_valkey_script,
         ], check=check)
 
         if not check:
             return proc
 
-        return pod_dir / "config" / "valkey.conf"
+        return self._read_volume_file(cfg_vol, self.valkey_uid, "valkey.conf")
 
     def start_valkey(self, idx: int) -> str:
-        pod_dir = self._ensure_pod_dirs("valkey", idx)
+        cfg_vol, data_vol = self._ensure_pod_vols("valkey", idx)
         cname = self.valkey_cname(idx)
 
         if cname not in self.containers:
@@ -239,22 +260,20 @@ class ValkeyClusterHarness:
             "--network-alias", short,
             "--read-only", "--user", self.valkey_uid, "--entrypoint", "",
             "--env", f"VALKEY_PASSWORD={VALKEY_PASS}",
-            "--volume", vol_opt(str(pod_dir / "config"), "/etc/valkey", runtime=self.runtime),
-            "--volume", vol_opt(str(pod_dir / "data"), "/data", runtime=self.runtime),
+            "--volume", f"{cfg_vol}:/etc/valkey",
+            "--volume", f"{data_vol}:/data",
             self.image, "valkey-server", "/etc/valkey/valkey.conf",
         ])
 
         return cname
 
-    def run_init_sentinel(self, idx: int, *, pod_ip: str = "10.89.0.20", wipe_config: bool = False) -> pathlib.Path:
-        pod_dir = self._ensure_pod_dirs("sentinel", idx, wipe_config=wipe_config)
+    def run_init_sentinel(self, idx: int, *, pod_ip: str = "10.89.0.20", wipe_config: bool = False) -> str:
+        cfg_vol, _ = self._ensure_pod_vols("sentinel", idx, wipe_config=wipe_config)
         fqdn = f"valkey-sentinel-{idx}.valkey-sentinel-headless.default.svc.cluster.local"
-        hosts = self._make_hosts(f"valkey-sentinel-{idx}", fqdn, pod_ip)
 
         run_cmd([
             self.runtime, "run", "--rm", "--network", self.network,
             "--hostname", f"valkey-sentinel-{idx}",
-            *self._hosts_flag(hosts),
             "--read-only", "--user", self.sent_uid, "--entrypoint", "",
             "--env", f"POD_NAME=valkey-sentinel-{idx}",
             "--env", "POD_NAMESPACE=default",
@@ -264,16 +283,16 @@ class ValkeyClusterHarness:
             "--env", "SENTINEL_HEADLESS_SERVICE=valkey-sentinel-headless",
             "--env", "SENTINEL_PEER_SCAN_COUNT=3",
             "--env", "VALKEY_PEER_SCAN_COUNT=3",
-            "--volume", vol_opt(str(pod_dir / "config"), "/etc/valkey", runtime=self.runtime),
+            "--volume", f"{cfg_vol}:/etc/valkey",
             "--volume", vol_opt(str(self.cfg_src / "sentinel.conf"), "/mnt/sentinel.conf", ro=True, runtime=self.runtime),
             "--volume", vol_opt(str(self.cfg_src / "sentinel-custom.conf"), "/mnt/sentinel-custom.conf", ro=True, runtime=self.runtime),
             self.image, "bash", "-c", self.init_sent_script,
         ])
 
-        return pod_dir / "config" / "sentinel.conf"
+        return self._read_volume_file(cfg_vol, self.sent_uid, "sentinel.conf")
 
     def start_sentinel(self, idx: int) -> str:
-        pod_dir = self._ensure_pod_dirs("sentinel", idx)
+        cfg_vol, _ = self._ensure_pod_vols("sentinel", idx)
         cname = self.sent_cname(idx)
 
         if cname not in self.containers:
@@ -290,7 +309,7 @@ class ValkeyClusterHarness:
             "--network-alias", "valkey-sentinel",
             "--read-only", "--user", self.sent_uid, "--entrypoint", "",
             "--env", f"SENTINEL_PASSWORD={self.sentinel_pass}",
-            "--volume", vol_opt(str(pod_dir / "config"), "/etc/valkey", runtime=self.runtime),
+            "--volume", f"{cfg_vol}:/etc/valkey",
             self.image, "valkey-sentinel", "/etc/valkey/sentinel.conf",
         ])
 
@@ -494,8 +513,8 @@ class TestValkeyHAIntegration(unittest.TestCase):
         # 4. Pod recreation of promoted non-0 primary (fresh /etc/valkey, new IP -> FQDN self-check)
         # Use force_rm (instant kill + rm) so Sentinel still reports new_idx as primary during init-valkey.
         self.cluster.force_rm(self.cluster.valkey_cname(new_idx))
-        conf_path = self.cluster.run_init_valkey(new_idx, pod_ip="10.89.10.99", wipe_config=True)
-        self.assertNotIn("replicaof ", conf_path.read_text(), "Recreated promoted primary must not get replicaof")
+        conf_text = self.cluster.run_init_valkey(new_idx, pod_ip="10.89.10.99", wipe_config=True)
+        self.assertNotIn("replicaof ", conf_text, "Recreated promoted primary must not get replicaof")
         self.cluster.start_valkey(new_idx)
 
         self.cluster.wait_until(
@@ -529,10 +548,9 @@ class TestValkeyHAIntegration(unittest.TestCase):
         # 5. Pod recreation of demoted valkey-0 with unreachable Sentinel -> peer probe must prevent split-brain
         self.cluster.force_rm(self.cluster.valkey_cname(0))
 
-        v0_conf = self.cluster.run_init_valkey(
+        v0_text = self.cluster.run_init_valkey(
             0, pod_ip="10.89.10.97", sentinel_host="unreachable-sentinel", wipe_config=True
         )
-        v0_text = v0_conf.read_text()
         self.assertTrue(
             any(f'replicaof "valkey-{i}.valkey-headless.default.svc.cluster.local" 6379' in v0_text for i in (1, 2)),
             f"valkey-0 peer probe must find an active non-0 primary, got:\n{v0_text}",
@@ -546,11 +564,12 @@ class TestValkeyHAIntegration(unittest.TestCase):
         # 6. Sentinel pod recreation with new IP -> discovers active non-0 primary from peer Sentinel
         #    and num-other-sentinels remains 2 (no stale voters)
         active_idx = self.cluster.wait_until(get_healthy_non_zero_master, timeout=25.0, desc="current non-0 primary before sentinel recreation")
+        other_non_zero = 3 - active_idx
         self.cluster.force_rm(self.cluster.sent_cname(2))
-        s2_conf = self.cluster.run_init_sentinel(2, pod_ip="10.89.10.98", wipe_config=True)
+        s2_text = self.cluster.run_init_sentinel(2, pod_ip="10.89.10.98", wipe_config=True)
         self.assertIn(
             f"sentinel monitor mymaster valkey-{active_idx}.valkey-headless",
-            s2_conf.read_text(),
+            s2_text,
             "Recreated sentinel must discover active primary from peer Sentinel",
         )
         self.cluster.start_sentinel(2)
@@ -568,10 +587,10 @@ class TestValkeyHAIntegration(unittest.TestCase):
             self.cluster.force_rm(self.cluster.sent_cname(s_idx))
 
         for s_idx in range(3):
-            s_conf = self.cluster.run_init_sentinel(s_idx, pod_ip=f"10.89.10.{30 + s_idx}", wipe_config=True)
+            s_text = self.cluster.run_init_sentinel(s_idx, pod_ip=f"10.89.10.{30 + s_idx}", wipe_config=True)
             self.assertIn(
                 f"sentinel monitor mymaster valkey-{active_idx}.valkey-headless",
-                s_conf.read_text(),
+                s_text,
                 f"Recreated sentinel-{s_idx} must discover active primary valkey-{active_idx} via Valkey probe",
             )
             self.cluster.start_sentinel(s_idx)
@@ -588,10 +607,89 @@ class TestValkeyHAIntegration(unittest.TestCase):
             f"All-restarted Sentinels must still report valkey-{active_idx} as primary, got {reported}",
         )
 
-        # 8. init-valkey on valkey-0 must refuse to bootstrap as PRIMARY when Sentinel and the active
-        #    primary are unreachable while a peer replica points to that non-0 primary
+        # 7b. Promoted non-0 primary recreated while Sentinel is unavailable:
+        #     - init-valkey must detect that surviving replicas report it as master_host and recover as PRIMARY (no cycle to valkey-0)
+        #     - init-sentinel when all Sentinels restart while promoted primary is down must also recover active_idx from replicas
         for s_idx in range(3):
             self.cluster.force_rm(self.cluster.sent_cname(s_idx))
+        self.cluster.force_rm(self.cluster.valkey_cname(active_idx))
+
+        s_from_replicas = self.cluster.run_init_sentinel(0, pod_ip="10.89.10.40", wipe_config=True)
+        self.assertIn(
+            f"sentinel monitor mymaster valkey-{active_idx}.valkey-headless",
+            s_from_replicas,
+            "Sentinel recreated while promoted primary is down must recover primary from surviving replicas' master_host",
+        )
+
+        promoted_recover_text = self.cluster.run_init_valkey(
+            active_idx, pod_ip="10.89.10.94", sentinel_host="unreachable-sentinel", wipe_config=True
+        )
+        self.assertNotIn(
+            "replicaof ",
+            promoted_recover_text,
+            f"Promoted non-0 primary recreated without Sentinel must recover as PRIMARY from surviving replicas, got:\n{promoted_recover_text}",
+        )
+        self.cluster.start_valkey(active_idx)
+        self.cluster.wait_until(
+            lambda: "role:master" in self.cluster.exec_valkey_cli(active_idx, "info", "replication", check=False).stdout,
+            desc=f"valkey-{active_idx} recovered as PRIMARY without Sentinel",
+        )
+
+        # 7c. Full-cluster restart after failover (all Valkey + all Sentinel pods recreated with
+        #     persisted /etc/valkey PVC config) -> promoted non-0 primary recovers as PRIMARY and
+        #     demoted valkey-0 stays replica, preserving post-failover writes.
+        self.cluster.wait_until(
+            lambda: "connected_slaves:2" in self.cluster.exec_valkey_cli(active_idx, "info", "replication", check=False).stdout,
+            timeout=25.0,
+            desc="both replicas reconnected before full-cluster restart",
+        )
+        self.cluster.wait_until(
+            lambda: self.cluster.exec_valkey_cli(active_idx, "set", "idx:full-restart", "persisted", check=False).stdout.strip() == "OK",
+            timeout=25.0,
+            desc="primary accepting writes before full-cluster restart",
+        )
+        self.cluster.exec_valkey_cli(active_idx, "save")
+
+        for v_idx in range(3):
+            self.cluster.force_rm(self.cluster.valkey_cname(v_idx))
+
+        # Recreate valkey-0 FIRST (without wiping its PVC config) while all peers and Sentinels are down
+        v0_full_restart = self.cluster.run_init_valkey(
+            0, pod_ip="10.89.10.93", sentinel_host="unreachable-sentinel", wipe_config=False
+        )
+        self.assertIn(
+            f'replicaof "valkey-{active_idx}.valkey-headless.default.svc.cluster.local" 6379',
+            v0_full_restart,
+            f"Demoted valkey-0 must retain replicaof from persisted PVC config on full-cluster restart, got:\n{v0_full_restart}",
+        )
+        self.cluster.start_valkey(0)
+
+        # Recreate promoted non-0 primary (persisted PVC config has no replicaof -> recovers as PRIMARY)
+        v_primary_restart = self.cluster.run_init_valkey(
+            active_idx, pod_ip="10.89.10.92", sentinel_host="unreachable-sentinel", wipe_config=False
+        )
+        self.assertNotIn("replicaof ", v_primary_restart, "Promoted primary must recover as PRIMARY from persisted PVC config")
+        self.cluster.start_valkey(active_idx)
+
+        v_other_restart = self.cluster.run_init_valkey(
+            other_non_zero, pod_ip="10.89.10.91", sentinel_host="unreachable-sentinel", wipe_config=False
+        )
+        self.assertIn("replicaof ", v_other_restart)
+        self.cluster.start_valkey(other_non_zero)
+
+        self.cluster.wait_until(
+            lambda: self.cluster.exec_valkey_cli(active_idx, "get", "idx:full-restart", check=False).stdout.strip() == "persisted",
+            timeout=25.0,
+            desc="post-failover data preserved after full-cluster restart",
+        )
+        self.cluster.wait_until(
+            lambda: "master_link_status:up" in self.cluster.exec_valkey_cli(0, "info", "replication", check=False).stdout,
+            timeout=25.0,
+            desc="valkey-0 replicating from promoted primary after full-cluster restart",
+        )
+
+        # 8. init-valkey on valkey-0 must refuse to bootstrap as PRIMARY when Sentinel and the active
+        #    primary are unreachable while a peer replica points to that non-0 primary
         self.cluster.force_rm(self.cluster.valkey_cname(0))
         self.cluster.force_rm(self.cluster.valkey_cname(active_idx))
 
@@ -632,10 +730,10 @@ class TestValkeySentinelAuthIntegration(unittest.TestCase):
         try:
             # Cold-start init-sentinel (before any Valkey or peer Sentinel is up) must expand
             # the short static monitor host to an FQDN matching Valkey's replica-announce-ip.
-            cold_sent_conf = cluster.run_init_sentinel(0, pod_ip="10.89.11.20")
+            cold_sent_text = cluster.run_init_sentinel(0, pod_ip="10.89.11.20")
             self.assertIn(
                 "sentinel monitor mymaster valkey-0.valkey-headless.default.svc.cluster.local 6379 2",
-                cold_sent_conf.read_text(),
+                cold_sent_text,
                 "Cold-start init-sentinel must expand short monitor host to FQDN",
             )
 
@@ -662,8 +760,8 @@ class TestValkeySentinelAuthIntegration(unittest.TestCase):
             self.assertNotEqual(unauth.returncode, 0, "Sentinel readinessProbe must fail when auth is enabled and password omitted")
 
             # init-valkey authenticates to Sentinel and discovers valkey-0
-            v1_conf = cluster.run_init_valkey(1, pod_ip="10.89.11.11")
-            self.assertIn("replicaof ", v1_conf.read_text())
+            v1_text = cluster.run_init_valkey(1, pod_ip="10.89.11.11")
+            self.assertIn("replicaof ", v1_text)
 
             # init-valkey must reject credentials containing newlines
             bad_nl = cluster.run_init_valkey(1, pod_ip="10.89.11.12", valkey_pass="bad\npass", check=False)

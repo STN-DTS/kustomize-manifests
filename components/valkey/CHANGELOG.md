@@ -14,8 +14,10 @@ Releases follow the repository tagging convention:
   `components/redis/`:
   - 3-replica Valkey StatefulSet + 3-replica Sentinel StatefulSet (`Parallel`
     pod management, scoped pod anti-affinity, `PodDisruptionBudgets`).
-  - Flat `/etc/valkey/valkey.conf` and `/etc/valkey/sentinel.conf` generation
-    (no `include` directives) so `CONFIG REWRITE` survives in-place restarts.
+  - Flat `/etc/valkey/valkey.conf` (persisted on the `data` PVC via `subPath: config`)
+    and `/etc/valkey/sentinel.conf` generation (no `include` directives) so
+    `CONFIG REWRITE` and post-failover primary/replica topology survive both
+    in-place restarts and full-cluster pod recreation.
   - Generated SHA-256 `aclfile` (`/etc/valkey/users.acl`) with optional
     workload ACL directory merge (`VALKEY_ACL_DIR`), unconditional `masterauth`,
     and optional Sentinel authentication via `valkey-secret` (`sentinel-password`).
