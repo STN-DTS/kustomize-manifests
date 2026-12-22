@@ -1,0 +1,530 @@
+#
+# Valkey StatefulSet (primary + replicas)
+#
+# Manages Valkey pods with stable network identities (valkey-0, valkey-1, ...).
+# By convention `valkey-0` is treated as the initial primary and the init
+# container arranges replication for non-primary ordinals using the stable
+# headless DNS name for the primary. Sentinels handle automated failover at
+# runtime; the StatefulSet itself does not automatically reassign primary
+# role in Kubernetes resources.
+#
+# Highlights:
+# - Stable pod identities and parallel recovery from StatefulSet
+# - Headless service enables per-pod DNS names needed for Valkey replication
+# - Preferred pod anti-affinity spreads replicas across nodes
+# - Init container creates per-pod flat configuration using Sentinel/peer discovery
+# - PersistentVolumeClaims provide per-pod durable storage
+# - PreStop hook provides a brief drain window before SIGTERM
+#
+# Overlays may adjust replica count, storage size, resource requests/limits,
+# or replace the init mechanism if you use an external bootstrapper.
+
+apiVersion: apps/v1
+kind: StatefulSet
+
+metadata:
+  name: valkey
+  labels:
+    app.kubernetes.io/role: server
+
+spec:
+  #
+  # Replica count: default 3 (1 primary + 2 replicas) for basic HA.
+  #
+  replicas: 3
+
+  #
+  # Parallel pod management avoids blocking recovery of healthy replicas if
+  # ordinal 0 is temporarily unhealthy.
+  #
+  podManagementPolicy: Parallel
+
+  #
+  # POD SELECTOR: Matches pods managed by this StatefulSet.
+  #
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: valkey
+      app.kubernetes.io/role: server
+
+  #
+  # serviceName ties this StatefulSet to the headless service used for DNS.
+  # Pods will be addressable as <statefulset>-<ordinal>.<serviceName>.
+  #
+  serviceName: valkey-headless
+
+  #
+  # Persistent storage template: each pod gets its own PVC named by ordinal.
+  # Size PVC to at least 4x maxmemory (default 1Gi for 256mb maxmemory) to
+  # leave headroom for AOF, RDB, and rewrite temporary files.
+  #
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 1Gi
+
+  #
+  # Pod template
+  #
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: valkey
+        app.kubernetes.io/role: server
+    spec:
+      automountServiceAccountToken: false
+
+      # Allow Valkey time to persist data on termination before SIGKILL.
+      terminationGracePeriodSeconds: 60
+
+      # Affinity / scheduling preferences
+      #
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: valkey
+                    app.kubernetes.io/role: server
+
+      #
+      # Pod-level security context
+      #
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 35534
+        runAsGroup: 35534
+        fsGroup: 35534
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+
+      #
+      # Init container prepares a single flat /etc/valkey/valkey.conf and
+      # /etc/valkey/users.acl so CONFIG REWRITE works cleanly across in-place
+      # container restarts without include-file conflicts.
+      #
+      initContainers:
+        - name: init-valkey
+          image: docker.io/valkey/valkey
+          command:
+            - bash
+            - -c
+            - |
+              set -euo pipefail
+
+              escape_valkey_str() {
+                local s="$1"
+                s="${s//\\/\\\\}"
+                s="${s//\"/\\\"}"
+                printf '%s' "$s"
+              }
+
+              validate_no_newlines() {
+                local name="$1" val="$2"
+                if [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]]; then
+                  echo "Error: ${name} must not contain CR or LF characters." >&2
+                  exit 1
+                fi
+              }
+
+              validate_no_newlines "VALKEY_PASSWORD" "$VALKEY_PASSWORD"
+              validate_no_newlines "SENTINEL_PASSWORD" "${SENTINEL_PASSWORD:-}"
+
+              # 1. Identify Pod and Stable FQDN
+              ordinal="${POD_NAME##*-}"
+              statefulset="${POD_NAME%-${ordinal}}"
+              pod_short="${POD_NAME}.${VALKEY_HEADLESS_SERVICE}"
+              detected_fqdn=$(hostname -f 2>/dev/null || true)
+              if [[ "$detected_fqdn" == *.* ]]; then
+                pod_fqdn="$detected_fqdn"
+              else
+                pod_fqdn="${pod_short}.${POD_NAMESPACE}.svc.cluster.local"
+              fi
+              fqdn_domain="${pod_fqdn#${POD_NAME}.}"
+              static_master="${statefulset}-0.${fqdn_domain}"
+
+              echo "Pod: $POD_NAME (Ordinal: $ordinal)"
+              echo "FQDN: $pod_fqdn (IP: $POD_IP)"
+
+              # 1b. Read durable previous role from persisted /etc/valkey/valkey.conf (if any)
+              #     so a full-cluster restart preserves post-failover topology instead of
+              #     promoting a stale ordinal-0 PVC.
+              prev_conf_exists=false
+              prev_replicaof_host=""
+              prev_replicaof_port=""
+              if [ -f /etc/valkey/valkey.conf ]; then
+                prev_conf_exists=true
+                prev_repl_line=$(grep -E '^[[:space:]]*(replicaof|slaveof)[[:space:]]+' /etc/valkey/valkey.conf | tail -n 1 || true)
+                if [ -n "$prev_repl_line" ]; then
+                  read -r _ raw_host raw_port <<< "$prev_repl_line"
+                  raw_host="${raw_host#\"}"
+                  raw_host="${raw_host%\"}"
+                  if [ -n "$raw_host" ] && [[ ! "$raw_host" =~ [[:space:]] ]] && [[ "$raw_port" =~ ^[0-9]+$ ]] && [ "$raw_port" -ge 1 ] && [ "$raw_port" -le 65535 ]; then
+                    prev_replicaof_host="$raw_host"
+                    prev_replicaof_port="$raw_port"
+                  fi
+                fi
+              fi
+
+              # 2. Generate ACL File (default user via SHA-256 hash + optional workload ACLs)
+              pass_hash=$(printf '%s' "$VALKEY_PASSWORD" | sha256sum | cut -d' ' -f1)
+              printf 'user default on #%s ~* &* +@all\n' "$pass_hash" > /etc/valkey/users.acl
+
+              if [ -n "${VALKEY_ACL_DIR:-}" ] && [ -d "$VALKEY_ACL_DIR" ]; then
+                shopt -s nullglob
+                for acl_file in "$VALKEY_ACL_DIR"/*.conf; do
+                  # Strip blank lines and comments (Valkey aclfile syntax rejects '#' comments)
+                  rc=0
+                  grep -vE '^[[:space:]]*(#|$)' "$acl_file" >> /etc/valkey/users.acl || rc=$?
+                  if [ "$rc" -gt 1 ]; then
+                    echo "Failed to read ACL file ${acl_file} (grep exit ${rc})" >&2
+                    exit "$rc"
+                  fi
+                done
+                shopt -u nullglob
+              fi
+
+              # 3. Discover Current Primary via Sentinel (with retry and response validation)
+              master_host=""
+              master_port="6379"
+              sentinel_answered=false
+              master_name="${SENTINEL_MASTER_NAME:-mymaster}"
+
+              echo "Attempting primary discovery via Sentinel ($SENTINEL_HOST:26379)..."
+              for attempt in 1 2 3; do
+                if [ -n "${SENTINEL_PASSWORD:-}" ]; then
+                  sentinel_info=$(VALKEYCLI_AUTH="$SENTINEL_PASSWORD" timeout 3s valkey-cli -h "$SENTINEL_HOST" -p 26379 --no-auth-warning --raw sentinel get-master-addr-by-name "$master_name" 2>/dev/null || true)
+                else
+                  sentinel_info=$(timeout 3s valkey-cli -h "$SENTINEL_HOST" -p 26379 --no-auth-warning --raw sentinel get-master-addr-by-name "$master_name" 2>/dev/null || true)
+                fi
+
+                reported_host=$(printf '%s\n' "$sentinel_info" | sed -n '1p')
+                reported_port=$(printf '%s\n' "$sentinel_info" | sed -n '2p')
+
+                if [ -n "$reported_host" ] && [[ ! "$reported_host" =~ [[:space:]] ]] && [[ "$reported_port" =~ ^[0-9]+$ ]] && [ "$reported_port" -ge 1 ] && [ "$reported_port" -le 65535 ]; then
+                  sentinel_answered=true
+                  echo "Sentinel reports primary is: ${reported_host}:${reported_port}"
+                  if [ "$reported_host" = "$pod_fqdn" ] || [ "$reported_host" = "$pod_short" ] || [ "$reported_host" = "$POD_IP" ]; then
+                    master_host=""
+                  else
+                    master_host="$reported_host"
+                    master_port="$reported_port"
+                  fi
+                  break
+                fi
+
+                [ "$attempt" -lt 3 ] && sleep 1
+              done
+
+              # 3b. Always scan all Valkey peers to gather live roles and replica upstreams,
+              #     failing closed on any internal peer conflict.
+              peer_master_count=0
+              peer_master=""
+              peer_points_to_self=false
+              peer_reported_master=""
+              peer_replica_conflict=false
+              peer_count="${VALKEY_PEER_SCAN_COUNT:-3}"
+              for (( idx=0; idx<peer_count; idx++ )); do
+                [ "$idx" = "$ordinal" ] && continue
+                peer_fqdn="${statefulset}-${idx}.${fqdn_domain}"
+                peer_info=$(VALKEYCLI_AUTH="$VALKEY_PASSWORD" timeout 2s valkey-cli -h "$peer_fqdn" -p 6379 --no-auth-warning info replication 2>/dev/null || true)
+                if printf '%s\n' "$peer_info" | grep -q '^role:master'; then
+                  peer_master_count=$((peer_master_count + 1))
+                  peer_master="$peer_fqdn"
+                  echo "Peer reports role:master: $peer_master"
+                elif printf '%s\n' "$peer_info" | grep -q '^role:slave'; then
+                  peer_mhost=$(printf '%s\n' "$peer_info" | sed -n 's/^master_host://p' | tr -d '\r' | head -n 1)
+                  if [ -n "$peer_mhost" ]; then
+                    if [ "$peer_mhost" = "$pod_fqdn" ] || [ "$peer_mhost" = "$pod_short" ] || [ "$peer_mhost" = "$POD_IP" ]; then
+                      peer_points_to_self=true
+                    elif [ -z "$peer_reported_master" ]; then
+                      peer_reported_master="$peer_mhost"
+                    elif [ "$peer_reported_master" != "$peer_mhost" ]; then
+                      peer_replica_conflict=true
+                    fi
+                  fi
+                fi
+              done
+
+              if [ "$peer_master_count" -gt 1 ]; then
+                echo "Refusing to initialize ${POD_NAME}: ${peer_master_count} peers report role:master. Exiting to retry." >&2
+                exit 1
+              elif [ "$peer_replica_conflict" = true ]; then
+                echo "Refusing to initialize ${POD_NAME}: surviving replicas disagree on upstream primary. Exiting to retry." >&2
+                exit 1
+              elif [ "$peer_points_to_self" = true ] && [ -n "$peer_reported_master" ]; then
+                echo "Refusing to initialize ${POD_NAME}: surviving replicas disagree (self vs ${peer_reported_master}). Exiting to retry." >&2
+                exit 1
+              elif [ "$peer_master_count" -eq 1 ] && [ "$peer_points_to_self" = true ]; then
+                echo "Refusing to initialize ${POD_NAME}: peer ${peer_master} reports role:master while another replica follows ${POD_NAME}. Exiting to retry." >&2
+                exit 1
+              elif [ "$peer_master_count" -eq 1 ] && [ -n "$peer_reported_master" ] && [ "$peer_reported_master" != "$peer_master" ]; then
+                echo "Refusing to initialize ${POD_NAME}: peer ${peer_master} reports role:master while a replica follows ${peer_reported_master}. Exiting to retry." >&2
+                exit 1
+              fi
+
+              # 3c. Reconcile Sentinel answers against the live peer snapshot and durable PVC role.
+              if [ "$sentinel_answered" = true ] && [ -z "$master_host" ]; then
+                if [ "$peer_master_count" -eq 1 ]; then
+                  echo "Refusing to start ${POD_NAME} as PRIMARY: Sentinel reported self, but peer ${peer_master} is already role:master. Exiting to retry." >&2
+                  exit 1
+                elif [ -n "$peer_reported_master" ]; then
+                  echo "Refusing to start ${POD_NAME} as PRIMARY: Sentinel reported self, but surviving replica follows ${peer_reported_master}. Exiting to retry." >&2
+                  exit 1
+                elif [ -n "$prev_replicaof_host" ] && [ "$peer_points_to_self" = false ]; then
+                  echo "Ignoring Sentinel self-report on ${POD_NAME}: persisted config shows prior REPLICA of ${prev_replicaof_host}. Falling back to peer/durable recovery."
+                  sentinel_answered=false
+                fi
+              elif [ "$sentinel_answered" = true ]; then
+                if [ "$prev_conf_exists" = true ] && [ "$master_host" != "$prev_replicaof_host" ] && [ "$peer_master" != "$master_host" ]; then
+                  echo "Ignoring uncorroborated Sentinel primary ${master_host}:${master_port} (not observed as role:master) on ${POD_NAME}. Falling back to peer/durable recovery."
+                  sentinel_answered=false
+                  master_host=""
+                  master_port="6379"
+                elif [ "$peer_master_count" -eq 1 ] && [ "$peer_master" != "$master_host" ]; then
+                  echo "Refusing to initialize ${POD_NAME}: Sentinel reported ${master_host}, but peer ${peer_master} reports role:master. Exiting to retry." >&2
+                  exit 1
+                elif [ "$peer_points_to_self" = true ]; then
+                  echo "Refusing to initialize ${POD_NAME}: Sentinel reported ${master_host}, but surviving replica follows ${POD_NAME}. Exiting to retry." >&2
+                  exit 1
+                elif [ -n "$peer_reported_master" ] && [ "$peer_reported_master" != "$master_host" ]; then
+                  echo "Refusing to initialize ${POD_NAME}: Sentinel reported ${master_host}, but surviving replica follows ${peer_reported_master}. Exiting to retry." >&2
+                  exit 1
+                fi
+              fi
+
+              # 4. Fallback when Sentinel is unreachable or discarded: use live peer snapshot and durable role.
+              if [ "$sentinel_answered" = false ]; then
+                if [ "$peer_master_count" -eq 1 ]; then
+                  if [ "$prev_conf_exists" = true ] && [ -z "$prev_replicaof_host" ] && [ -z "$peer_reported_master" ]; then
+                    echo "Refusing to demote ${POD_NAME} to ${peer_master}: persisted config shows prior PRIMARY role and no replica corroborates ${peer_master}. Exiting to retry." >&2
+                    exit 1
+                  fi
+                  master_host="$peer_master"
+                elif [ "$peer_points_to_self" = true ]; then
+                  echo "Surviving replicas report ${POD_NAME} as their upstream primary; recovering as PRIMARY."
+                  master_host=""
+                elif [ -n "$peer_reported_master" ]; then
+                  echo "Refusing to fall back on ${POD_NAME}: Sentinel is unreachable and peer is replicating from ${peer_reported_master}. Exiting to retry." >&2
+                  exit 1
+                elif [ "$prev_conf_exists" = true ]; then
+                  if [ -n "$prev_replicaof_host" ]; then
+                    echo "Recovering prior REPLICA role from persisted config: ${prev_replicaof_host}:${prev_replicaof_port}"
+                    master_host="$prev_replicaof_host"
+                    master_port="$prev_replicaof_port"
+                  else
+                    echo "Recovering prior PRIMARY role from persisted config."
+                    master_host=""
+                  fi
+                elif [ "$ordinal" = "0" ]; then
+                  master_host=""
+                else
+                  master_host="$static_master"
+                fi
+              fi
+
+              # 5. Render Single Flat Configuration File atomically (no includes)
+              escaped_pass=$(escape_valkey_str "$VALKEY_PASSWORD")
+              {
+                cat /mnt/valkey.conf
+                printf '\n'
+                cat /mnt/valkey-custom.conf
+                printf '\n# Generated by init-valkey\n'
+                printf 'aclfile "/etc/valkey/users.acl"\n'
+                printf 'masterauth "%s"\n' "$escaped_pass"
+                printf 'replica-announce-ip "%s"\n' "$pod_fqdn"
+                printf 'replica-announce-port 6379\n'
+                if [ -n "$master_host" ]; then
+                  echo "Role: REPLICA of ${master_host}:${master_port}" >&2
+                  printf 'replicaof "%s" %s\n' "$master_host" "$master_port"
+                else
+                  echo "Role: PRIMARY" >&2
+                fi
+              } > /etc/valkey/valkey.conf.tmp
+              mv /etc/valkey/valkey.conf.tmp /etc/valkey/valkey.conf
+
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: VALKEY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: valkey-secret
+                  key: password
+            - name: SENTINEL_HOST
+              value: "valkey-sentinel"
+            - name: SENTINEL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: valkey-secret
+                  key: sentinel-password
+                  optional: true
+            - name: VALKEY_HEADLESS_SERVICE
+              value: "valkey-headless"
+            - name: VALKEY_ACL_DIR
+              value: "/etc/valkey-acl"
+            - name: VALKEY_PEER_SCAN_COUNT
+              value: "3"
+
+          # CPU limits are intentionally omitted to avoid CFS throttling.
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 128Mi
+
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+
+          volumeMounts:
+            - name: data
+              mountPath: /etc/valkey
+              subPath: config
+            - name: valkey-config
+              mountPath: /mnt/valkey.conf
+              subPath: valkey.conf
+            - name: valkey-custom-config
+              mountPath: /mnt/valkey-custom.conf
+              subPath: valkey-custom.conf
+
+      #
+      # Main valkey container
+      #
+      containers:
+        - name: valkey
+          image: docker.io/valkey/valkey
+
+          ports:
+            - name: valkey
+              containerPort: 6379
+
+          env:
+            - name: VALKEY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: valkey-secret
+                  key: password
+
+          command:
+            - valkey-server
+            - /etc/valkey/valkey.conf
+
+          # Resource requests and memory limit (keep maxmemory <= 50% of memory limit for fork CoW headroom).
+          # CPU limits are intentionally omitted to avoid CFS throttling.
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 768Mi
+
+          #
+          # Health checks:
+          # - startupProbe protects slow AOF/RDB loads before liveness runs
+          # - readinessProbe requires exact PONG (rejects NOAUTH/LOADING)
+          # - livenessProbe checks event loop responsiveness while tolerating LOADING/MASTERDOWN
+          #
+          startupProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - out=$(VALKEYCLI_AUTH="$VALKEY_PASSWORD" valkey-cli --no-auth-warning ping 2>/dev/null) && [ "$out" = "PONG" ]
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 30
+
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - out=$(VALKEYCLI_AUTH="$VALKEY_PASSWORD" valkey-cli --no-auth-warning ping 2>/dev/null) && [ "$out" = "PONG" ]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -c
+                - |
+                  out=$(VALKEYCLI_AUTH="$VALKEY_PASSWORD" valkey-cli --no-auth-warning ping 2>/dev/null)
+                  case "$out" in
+                    PONG|LOADING*|MASTERDOWN*) exit 0 ;;
+                    *) exit 1 ;;
+                  esac
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+
+          #
+          # Lifecycle hooks: brief drain sleep before SIGTERM triggers Valkey's native save/shutdown.
+          #
+          lifecycle:
+            preStop:
+              exec:
+                command:
+                  - sh
+                  - -c
+                  - sleep 5
+
+          #
+          # Container security context
+          #
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+
+          #
+          # VOLUME MOUNTS
+          #
+          volumeMounts:
+            - name: data
+              mountPath: /data
+              subPath: data
+            - name: data
+              mountPath: /etc/valkey
+              subPath: config
+
+      #
+      # Volumes (non-PVC)
+      #
+      volumes:
+        - name: valkey-config
+          configMap:
+            name: valkey-config
+
+        - name: valkey-custom-config
+          configMap:
+            name: valkey-custom-config

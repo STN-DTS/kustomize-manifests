@@ -1,0 +1,35 @@
+# DEV SENTINEL PATCH
+#
+# Configures Sentinels for development with minimal setup.
+# This patch overrides the base Sentinel StatefulSet with dev-specific settings:
+#   - 1 replica: Single Sentinel with no Sentinel redundancy
+#   - Minimal resources: suitable for development environments
+#
+# Key differences from production:
+#   - With monitor quorum 1, the Sentinel can authorize failover
+#   - A single Sentinel provides no redundancy for monitoring/failover
+
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: valkey-sentinel
+spec:
+  # A single Sentinel is not redundant.
+  replicas: 1
+  template:
+    spec:
+      initContainers:
+        - name: init-sentinel
+          env:
+            - name: SENTINEL_HEADLESS_SERVICE
+              value: "valkey-sentinel-headless-dev"
+            - name: SENTINEL_PEER_SCAN_COUNT
+              value: "1"
+      containers:
+        - name: sentinel
+          resources:
+            requests:
+              cpu: 25m
+              memory: 64Mi
+            limits:
+              memory: 128Mi

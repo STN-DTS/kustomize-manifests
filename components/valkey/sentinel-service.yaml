@@ -1,0 +1,28 @@
+#
+# Valkey Sentinel ClusterIP Service (client-facing)
+#
+# Provides a single ClusterIP address that clients can use to query Sentinel
+# for the current primary, lists of replicas, or other Sentinel commands.
+# This is convenient for client code or tools that expect a single hostname.
+#
+# Example (from inside the cluster):
+#   valkey-cli -h valkey-sentinel -p 26379 sentinel masters
+#   valkey-cli -h valkey-sentinel -p 26379 sentinel replicas mymaster
+#
+# Caveat: The Sentinel instances still use the headless Service for
+# peer-to-peer discovery and quorum. The ClusterIP is intended for client
+# queries, not for Sentinel internal coordination.
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: valkey-sentinel
+spec:
+  selector:
+    app.kubernetes.io/name: valkey
+    app.kubernetes.io/role: sentinel
+  type: ClusterIP
+  ports:
+    - name: sentinel
+      port: 26379
+      targetPort: sentinel

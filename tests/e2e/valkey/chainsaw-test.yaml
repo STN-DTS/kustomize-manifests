@@ -1,0 +1,172 @@
+apiVersion: chainsaw.kyverno.io/v1alpha1
+kind: Test
+metadata:
+  name: valkey
+spec:
+  timeouts:
+    apply: 30s
+    assert: 240s
+    cleanup: 120s
+    exec: 120s
+  steps:
+    - name: deploy-valkey-dev-overlay
+      try:
+        - script:
+            content: kubectl apply --kustomize ../../../examples/valkey/overlays/dev -n "$NAMESPACE"
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: StatefulSet
+              metadata:
+                name: valkey-dev
+              status:
+                readyReplicas: 3
+                currentReplicas: 3
+        - assert:
+            resource:
+              apiVersion: apps/v1
+              kind: StatefulSet
+              metadata:
+                name: valkey-sentinel-dev
+              status:
+                readyReplicas: 1
+                currentReplicas: 1
+        - assert:
+            resource:
+              apiVersion: policy/v1
+              kind: PodDisruptionBudget
+              metadata:
+                name: valkey-dev
+              status:
+                currentHealthy: 3
+                disruptionsAllowed: 1
+        - assert:
+            resource:
+              apiVersion: policy/v1
+              kind: PodDisruptionBudget
+              metadata:
+                name: valkey-sentinel-dev
+              status:
+                currentHealthy: 1
+                disruptionsAllowed: 1
+      catch:
+        - describe:
+            apiVersion: apps/v1
+            kind: StatefulSet
+        - describe:
+            apiVersion: v1
+            kind: Pod
+        - podLogs:
+            selector: app.kubernetes.io/name=valkey,app.kubernetes.io/role=server
+        - podLogs:
+            selector: app.kubernetes.io/name=valkey,app.kubernetes.io/role=sentinel
+        - events: {}
+
+    - name: verify-auth-replication-and-sentinel
+      try:
+        - script:
+            content: |
+              set -euo pipefail
+              VALKEY_PASS=$(kubectl get secret valkey-secret-dev -n "$NAMESPACE" -o jsonpath='{.data.password}' | base64 -d)
+
+              # 1. Unauthenticated access must be rejected
+              UNAUTH=$(kubectl exec -n "$NAMESPACE" valkey-dev-0 -c valkey -- valkey-cli --no-auth-warning PING 2>&1 || true)
+              if ! echo "$UNAUTH" | grep -q "NOAUTH"; then
+                echo "Expected NOAUTH for unauthenticated PING, got: $UNAUTH" >&2
+                exit 1
+              fi
+
+              # 2. Wait for primary to report role:master with 2 connected replicas
+              INFO=""
+              for i in $(seq 1 30); do
+                INFO=$(kubectl exec -n "$NAMESPACE" valkey-dev-0 -c valkey -- env VALKEYCLI_AUTH="$VALKEY_PASS" valkey-cli --no-auth-warning INFO replication)
+                if echo "$INFO" | grep -q "role:master" && echo "$INFO" | grep -q "connected_slaves:2"; then
+                  break
+                fi
+                sleep 1
+              done
+              if ! (echo "$INFO" | grep -q "role:master" && echo "$INFO" | grep -q "connected_slaves:2"); then
+                echo "Timed out waiting for role:master with 2 connected replicas; last INFO:" >&2
+                echo "$INFO" >&2
+                exit 1
+              fi
+
+              # 3. Write on primary and read back from both replicas (retry briefly in case
+              #    min-replicas-to-write lag check is still settling right after connect)
+              TEST_VAL="chainsaw-e2e-ok"
+              SET_OUT=""
+              for i in $(seq 1 15); do
+                SET_OUT=$(kubectl exec -n "$NAMESPACE" valkey-dev-0 -c valkey -- env VALKEYCLI_AUTH="$VALKEY_PASS" valkey-cli --no-auth-warning SET e2e:key "$TEST_VAL" 2>&1 || true)
+                if [ "$SET_OUT" = "OK" ]; then
+                  break
+                fi
+                sleep 1
+              done
+              if [ "$SET_OUT" != "OK" ]; then
+                echo "Expected 'OK' from primary SET e2e:key, got: '$SET_OUT'" >&2
+                exit 1
+              fi
+
+              for replica in valkey-dev-1 valkey-dev-2; do
+                for i in $(seq 1 15); do
+                  GOT=$(kubectl exec -n "$NAMESPACE" "$replica" -c valkey -- env VALKEYCLI_AUTH="$VALKEY_PASS" valkey-cli --no-auth-warning GET e2e:key)
+                  if [ "$GOT" = "$TEST_VAL" ]; then
+                    break
+                  fi
+                  sleep 1
+                done
+                if [ "$GOT" != "$TEST_VAL" ]; then
+                  echo "Replica $replica returned '$GOT', expected '$TEST_VAL'" >&2
+                  exit 1
+                fi
+              done
+
+              # 4. Wait for Sentinel to report a healthy monitored primary, then verify
+              #    headless-Service DNS resolution and authenticated master role through it
+              SENTINEL_FLAGS=""
+              for i in $(seq 1 30); do
+                SENTINEL_FLAGS=$(kubectl exec -n "$NAMESPACE" valkey-sentinel-dev-0 -c sentinel -- \
+                  valkey-cli -p 26379 --raw SENTINEL master mymaster | awk '/^flags$/{getline; print}')
+                if [ "$SENTINEL_FLAGS" = "master" ]; then
+                  break
+                fi
+                sleep 1
+              done
+              if [ "$SENTINEL_FLAGS" != "master" ]; then
+                echo "Expected healthy Sentinel master flags 'master', got: '$SENTINEL_FLAGS'" >&2
+                exit 1
+              fi
+
+              MASTER_ADDR=$(kubectl exec -n "$NAMESPACE" valkey-sentinel-dev-0 -c sentinel -- \
+                valkey-cli -p 26379 --raw SENTINEL get-master-addr-by-name mymaster)
+              MASTER_HOST=$(echo "$MASTER_ADDR" | sed -n '1p')
+              MASTER_PORT=$(echo "$MASTER_ADDR" | sed -n '2p')
+              echo "Sentinel reports master: ${MASTER_HOST}:${MASTER_PORT}"
+              case "$MASTER_HOST" in
+                "valkey-dev-0.valkey-headless-dev.${NAMESPACE}.svc."*)
+                  ;;
+                *)
+                  echo "Unexpected Sentinel master host: '${MASTER_HOST}'" >&2
+                  exit 1
+                  ;;
+              esac
+              if [ "$MASTER_PORT" != "6379" ]; then
+                echo "Unexpected Sentinel master port: '${MASTER_PORT}'" >&2
+                exit 1
+              fi
+
+              DISCOVERED_INFO=$(kubectl exec -n "$NAMESPACE" valkey-sentinel-dev-0 -c sentinel -- \
+                env VALKEYCLI_AUTH="$VALKEY_PASS" valkey-cli -h "$MASTER_HOST" -p "$MASTER_PORT" --no-auth-warning INFO replication)
+              echo "$DISCOVERED_INFO" | grep -q "role:master"
+              DISCOVERED_VAL=$(kubectl exec -n "$NAMESPACE" valkey-sentinel-dev-0 -c sentinel -- \
+                env VALKEYCLI_AUTH="$VALKEY_PASS" valkey-cli -h "$MASTER_HOST" -p "$MASTER_PORT" --no-auth-warning GET e2e:key)
+              if [ "$DISCOVERED_VAL" != "$TEST_VAL" ]; then
+                echo "Expected '$TEST_VAL' via Sentinel-discovered master, got '$DISCOVERED_VAL'" >&2
+                exit 1
+              fi
+      catch:
+        - podLogs:
+            selector: app.kubernetes.io/name=valkey,app.kubernetes.io/role=server
+        - podLogs:
+            selector: app.kubernetes.io/name=valkey,app.kubernetes.io/role=sentinel
+        - events: {}

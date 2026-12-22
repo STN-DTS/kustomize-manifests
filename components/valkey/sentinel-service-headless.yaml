@@ -1,0 +1,30 @@
+# Valkey Sentinel headless Service
+#
+# Provides per-pod DNS records required for Sentinel-to-Sentinel discovery
+# and quorum formation. Each Sentinel instance must be able to resolve the
+# other Sentinel pods' DNS records so they can elect leaders and coordinate
+# failover.
+#
+# Example FQDNs created by this headless Service:
+# - `valkey-sentinel-0.valkey-sentinel-headless.<namespace>.svc.cluster.local`
+# - `valkey-sentinel-1.valkey-sentinel-headless.<namespace>.svc.cluster.local`
+# - `valkey-sentinel-2.valkey-sentinel-headless.<namespace>.svc.cluster.local`
+#
+# Use this service for internal Sentinel peer discovery only. External clients
+# should query the ClusterIP sentinel service (or use valkey-cli with Sentinel)
+# rather than directly addressing headless records.
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: valkey-sentinel-headless
+spec:
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: valkey
+    app.kubernetes.io/role: sentinel
+  clusterIP: None
+  ports:
+    - name: sentinel
+      port: 26379
+      targetPort: sentinel
