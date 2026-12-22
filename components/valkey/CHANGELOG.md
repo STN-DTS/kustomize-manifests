@@ -7,6 +7,8 @@ Releases follow the repository tagging convention:
 
 ## [Unreleased]
 
+## [valkey-9.2.2.000] - 2026-12-22
+
 ### Added
 - Initial Valkey `9.2.2` (`docker.io/valkey/valkey:9.2.2-trixie`) primary/replica
   StatefulSet + Sentinel Kustomize component (`components/valkey/`) and
@@ -31,3 +33,6 @@ Releases follow the repository tagging convention:
     `valkey-sentinel-custom-config`) for safe same-namespace coexistence with
     `components/redis/`, and omitted the deprecated static ordinal-0 ClusterIP
     Service (clients discover the active primary via `valkey-sentinel:26379`).
+
+[Unreleased]: https://github.com/STN-DTS/kustomize-manifests/compare/valkey-9.2.2.000...HEAD
+[valkey-9.2.2.000]: https://github.com/STN-DTS/kustomize-manifests/releases/tag/valkey-9.2.2.000
