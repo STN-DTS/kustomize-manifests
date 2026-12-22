@@ -717,9 +717,6 @@ class TestValkeyHAIntegration(unittest.TestCase):
         )
         self.cluster.start_valkey(other_non_zero)
 
-        # Remove the stale-fallback sentinel-0 before step 7d's no-sentinel peer-conflict tests
-        self.cluster.force_rm(self.cluster.sent_cname(0))
-
         self.cluster.wait_until(
             lambda: self.cluster.exec_valkey_cli(active_idx, "get", "idx:full-restart", check=False).stdout.strip() == "persisted",
             timeout=25.0,
@@ -730,6 +727,18 @@ class TestValkeyHAIntegration(unittest.TestCase):
             timeout=25.0,
             desc="valkey-0 replicating from promoted primary after full-cluster restart",
         )
+
+        # With stale sentinel-0 STILL running and reporting static valkey-0 (now a read-only replica),
+        # a newly initialized sentinel-1 must reject that stale peer answer and discover active_idx.
+        s1_reconciled = self.cluster.run_init_sentinel(1, pod_ip="10.89.10.43", wipe_config=True)
+        self.assertIn(
+            f"sentinel monitor mymaster valkey-{active_idx}.valkey-headless",
+            s1_reconciled,
+            f"init-sentinel must reject stale peer Sentinel reporting read-only valkey-0 and discover valkey-{active_idx}, got:\n{s1_reconciled}",
+        )
+
+        # Remove the stale-fallback sentinel-0 before step 7d's no-sentinel peer-conflict tests
+        self.cluster.force_rm(self.cluster.sent_cname(0))
 
         # 7d. Conflicting-primary fail-closed checks (simulated partition where stale valkey-0
         #     still reports role:master alongside active_idx while other_non_zero follows active_idx):

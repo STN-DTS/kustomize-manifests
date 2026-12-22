@@ -158,9 +158,13 @@ spec:
                 static_host=$(expand_short_host "$static_host")
               fi
 
-              # 1. Discover current primary from peer Sentinels before falling back to static config.
+              # 1. Discover current primary from peer Sentinels, reconciling against live Valkey roles
+              #    so a stale peer Sentinel (e.g. from a Sentinel-first restart) cannot propagate
+              #    a read-only replica as the monitored primary.
               discovered_host=""
-              discovered_port="$static_port"
+              discovered_port=""
+              peer_fallback_host=""
+              peer_fallback_port=""
               sent_peer_count="${SENTINEL_PEER_SCAN_COUNT:-3}"
               if [[ "$ordinal" =~ ^[0-9]+$ ]]; then
                 for (( idx=0; idx<sent_peer_count; idx++ )); do
@@ -175,15 +179,25 @@ spec:
                   reported_host=$(printf '%s\n' "$peer_info" | sed -n '1p')
                   reported_port=$(printf '%s\n' "$peer_info" | sed -n '2p')
                   if [ -n "$reported_host" ] && [[ ! "$reported_host" =~ [[:space:]] ]] && [[ "$reported_port" =~ ^[0-9]+$ ]] && [ "$reported_port" -ge 1 ] && [ "$reported_port" -le 65535 ]; then
-                    discovered_host=$(expand_short_host "$reported_host")
-                    discovered_port="$reported_port"
-                    echo "Discovered primary via peer Sentinel (${peer_sent}): ${discovered_host}:${discovered_port}"
-                    break
+                    candidate_host=$(expand_short_host "$reported_host")
+                    candidate_port="$reported_port"
+                    cand_info=$(VALKEYCLI_AUTH="$VALKEY_PASSWORD" timeout 2s valkey-cli -h "$candidate_host" -p "$candidate_port" --no-auth-warning info replication 2>/dev/null || true)
+                    if printf '%s\n' "$cand_info" | grep -q '^role:master'; then
+                      discovered_host="$candidate_host"
+                      discovered_port="$candidate_port"
+                      echo "Discovered verified primary via peer Sentinel (${peer_sent}): ${discovered_host}:${discovered_port}"
+                      break
+                    elif printf '%s\n' "$cand_info" | grep -q '^role:slave'; then
+                      echo "Ignoring stale peer Sentinel (${peer_sent}) target ${candidate_host}:${candidate_port}: reports role:slave."
+                    elif [ -z "$peer_fallback_host" ]; then
+                      peer_fallback_host="$candidate_host"
+                      peer_fallback_port="$candidate_port"
+                    fi
                   fi
                 done
               fi
 
-              # 2. If no peer Sentinel answered (e.g. full Sentinel restart), probe Valkey pods directly.
+              # 2. If no peer Sentinel provided a verified live primary, probe Valkey pods directly.
               #    Prefer an active role:master; if the primary is down, recover the agreed-upon
               #    master_host/master_port reported by surviving replicas rather than falling back to ordinal 0.
               if [ -z "$discovered_host" ] && [ -n "$static_host" ]; then
@@ -245,8 +259,8 @@ spec:
                 fi
               fi
 
-              target_host="${discovered_host:-$static_host}"
-              target_port="${discovered_port:-$static_port}"
+              target_host="${discovered_host:-${peer_fallback_host:-$static_host}}"
+              target_port="${discovered_port:-${peer_fallback_port:-$static_port}}"
 
               escaped_valkey_pass=$(escape_valkey_str "$VALKEY_PASSWORD")
 
