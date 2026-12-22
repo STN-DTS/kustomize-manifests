@@ -7,6 +7,39 @@ Releases follow the repository tagging convention:
 
 ## [Unreleased]
 
+### Upgrade Notes
+- Redis PVC layout (`/data` at PVC root, `/etc/redis` on `emptyDir`), Service
+  names, and ConfigMap names remain unchanged — no data migration or overlay
+  changes are required.
+- Init containers now fail closed (exit non-zero to retry) when live
+  replication topology is contradictory (conflicting `role:master` peers or
+  disagreeing replica upstreams), when passwords contain CR/LF characters, or
+  when workload ACL files fail to read.
+- Because `/etc/redis` remains ephemeral (`emptyDir`) to preserve backward
+  compatibility with existing Redis PVCs, full-cluster cold restarts without
+  any surviving peers still fall back to ordinal `0` (unlike `components/valkey`,
+  which persists config on a PVC `subPath`).
+
+### Fixed
+- Hardened `init-redis` and `init-sentinel` to always scan all Redis peers
+  without early `break`, fail closed on conflicting primaries or disagreeing
+  replica upstreams, and reconcile Sentinel answers against live peer roles and
+  replica upstreams.
+- Updated `init-redis` to recover a promoted non-0 primary when surviving
+  replicas report it as `master_host` while Sentinel is unavailable (preventing
+  a replication cycle to `redis-0`), write `/etc/redis/redis.conf` atomically,
+  validate TCP ports (`1–65535`), reject CR/LF in credentials, fail on workload
+  ACL `grep` read errors (`rc > 1`), and honor `SENTINEL_MASTER_NAME`.
+- Updated `init-sentinel` to recover the primary from surviving replicas'
+  `master_host`/`master_port` when all Sentinels restart while the promoted
+  primary is down, validate TCP ports (`1–65535`), and reject CR/LF in
+  credentials.
+- Corrected the `replica-priority` comment in `components/redis/config/redis.conf`
+  (lower non-zero values are preferred; `0` disables promotion).
+- Set `SENTINEL_PEER_SCAN_COUNT: "1"` in `examples/redis/overlays/dev/sentinel-patch.yaml`
+  and retried the initial `SET` in `tests/e2e/redis/chainsaw-test.yaml` to avoid
+  a startup `NOREPLICAS` race.
+
 ## [redis-8.12.2.001] - 2026-12-22
 
 ### Fixed
