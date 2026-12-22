@@ -179,6 +179,7 @@ class TestRedisBaseManifests(unittest.TestCase):
         self.assertRegex(sentinel_conf, r"(?m)^dir\s+/etc/redis\b")
         self.assertRegex(sentinel_conf, r"(?m)^sentinel\s+resolve-hostnames\s+yes\b")
         self.assertRegex(sentinel_conf, r"(?m)^sentinel\s+announce-hostnames\s+yes\b")
+        self.assertRegex(sentinel_conf, r"(?m)^off-cpu-tracking\s+no\b")
         failover_match = re.search(r"(?m)^sentinel\s+failover-timeout\s+mymaster\s+(\d+)", sentinel_conf)
         self.assertIsNotNone(failover_match)
         self.assertGreaterEqual(int(failover_match.group(1)), 30000)

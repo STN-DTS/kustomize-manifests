@@ -7,6 +7,12 @@ Releases follow the repository tagging convention:
 
 ## [Unreleased]
 
+### Fixed
+- Disabled `off-cpu-tracking` in `components/redis/config/sentinel.conf` to stop
+  benign `Event loop cycle off-CPU (blocked)` warning floods caused by
+  Sentinel's synchronous DNS lookups when `sentinel resolve-hostnames yes` is
+  enabled on Redis 8.12+.
+
 ## [redis-8.12.2.000] - 2026-12-15
 
 ### Changed
