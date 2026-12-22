@@ -1,0 +1,55 @@
+#
+# Base Kustomization for a highly-available Valkey deployment (with Sentinel)
+#
+# This kustomization defines the core resources and generated ConfigMaps
+# for running Valkey with Sentinel for automatic failover. It intentionally
+# contains only base (environment-agnostic) resources — overlays should
+# supply environment-specific patches, secrets, and other customizations.
+
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+# Global labels applied to all resources created by this kustomization.
+# Uses the `app.kubernetes.io/*` conventions so tools and dashboards can
+# consistently identify resources.
+labels:
+  - pairs:
+      app.kubernetes.io/name: valkey
+      app.kubernetes.io/component: database
+      app.kubernetes.io/managed-by: kustomize
+      app.kubernetes.io/part-of: valkey
+      app.kubernetes.io/version: 9.2.2
+
+images:
+  - name: docker.io/valkey/valkey
+    newTag: 9.2.2-trixie
+
+# Generate ConfigMaps from the local config files. Kustomize appends a
+# content-hash suffix to each generated ConfigMap name; when the file
+# contents change, the resulting ConfigMap name changes, which triggers
+# rolling updates for pods that reference them.
+configMapGenerator:
+  - name: valkey-config
+    files:
+      - ./config/valkey.conf
+  - name: valkey-custom-config
+    files:
+      - ./config/valkey-custom.conf
+  - name: valkey-sentinel-config
+    files:
+      - ./config/sentinel.conf
+  - name: valkey-sentinel-custom-config
+    files:
+      - ./config/sentinel-custom.conf
+
+# Base resources included in this kustomization. Overlays may add or patch
+# these resources to adjust settings (e.g., replicas, resource requests,
+# or secrets) per environment.
+resources:
+  - ./pod-disruption-budgets.yaml    # PDBs preserving Valkey & Sentinel HA during drains
+  - ./valkey-secret.yaml             # Secret with Valkey credentials (patched in overlays)
+  - ./valkey-service-headless.yaml   # Headless Service for stable DNS per pod
+  - ./valkey-statefulset.yaml        # StatefulSet managing Valkey primary/replicas
+  - ./sentinel-service-headless.yaml # Headless Service used by Sentinels for discovery
+  - ./sentinel-service.yaml          # ClusterIP Service for Sentinel clients
+  - ./sentinel-statefulset.yaml      # StatefulSet managing Sentinel instances

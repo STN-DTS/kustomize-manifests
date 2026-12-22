@@ -1,0 +1,39 @@
+#
+# DEV OVERLAY KUSTOMIZATION
+#
+# This overlay provides a basic Valkey setup for development and testing.
+# It inherits all base resources and applies dev-specific customizations:
+#   - Valkey primary and replicas for development testing
+#   - Single Sentinel with quorum 1 (no Sentinel redundancy)
+#   - Minimal resource requests/limits for development
+#   - 1Gi persistent storage
+#   - nameSuffix "-dev" to isolate dev resources
+#
+# Deployment:
+#   kubectl apply --kustomize examples/valkey/overlays/dev/
+#
+# Cleanup:
+#   kubectl delete --kustomize examples/valkey/overlays/dev/
+
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+nameSuffix: -dev
+
+labels:
+  # It is essential for this label (or at least one unique label per environment)
+  # to be part of selectors to ensure they are applied correctly.
+  - includeSelectors: true
+    pairs:
+      app.kubernetes.io/instance: dev
+
+resources:
+  # - github.com/stn-dts/kustomize-manifests/components/valkey?ref=valkey-9.2.2.000
+  - ../../../../components/valkey
+
+# Patches override base configuration with dev-specific values.
+patches:
+  - path: ./valkey-custom-patch.yaml
+  - path: ./valkey-secret-patch.yaml
+  - path: ./sentinel-custom-patch.yaml
+  - path: ./sentinel-patch.yaml
+  - path: ./statefulset-patch.yaml

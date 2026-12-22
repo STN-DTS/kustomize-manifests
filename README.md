@@ -37,6 +37,11 @@ templates for common application deployments.
   StatefulSets, DaemonSets, and CronJobs when referenced ConfigMaps or Secrets
   are updated. Its Role and namespace setting scope it to the namespace where it
   is deployed.
+- **valkey** ([changelog](components/valkey/CHANGELOG.md)): Valkey
+  primary/replica StatefulSets with Sentinel. This is not Valkey Cluster mode.
+  Clients discover the current primary through the `valkey-sentinel` ClusterIP
+  service (`26379`). Uses prefixed resource and ConfigMap names so it can be
+  deployed side-by-side with `redis` during migration.
 
 ## Versioning
 
@@ -92,6 +97,10 @@ customize the base components for different environments:
 
 - **redis/dev**: Development environment with one initial Redis primary, two
   replicas, and one Sentinel. Redis requires a password; Sentinel client access
+  is unauthenticated. The overlay contains an example password and is only for
+  disposable development/testing, not production.
+- **valkey/dev**: Development environment with one initial Valkey primary, two
+  replicas, and one Sentinel. Valkey requires a password; Sentinel client access
   is unauthenticated. The overlay contains an example password and is only for
   disposable development/testing, not production.
 
@@ -168,6 +177,7 @@ python3 -m unittest \
   tests/reloader/test_manifests.py \
   tests/keel/test_manifests.py \
   tests/redis/test_manifests.py \
+  tests/valkey/test_manifests.py \
   tests/opensearch/test_manifests.py \
   -v
 
@@ -176,16 +186,20 @@ kubectl kustomize components/reloader | kubeconform -strict -summary
 kubectl kustomize components/keel | kubeconform -strict -summary
 kubectl kustomize components/redis | kubeconform -strict -summary
 kubectl kustomize examples/redis/overlays/dev | kubeconform -strict -summary
+kubectl kustomize components/valkey | kubeconform -strict -summary
+kubectl kustomize examples/valkey/overlays/dev | kubeconform -strict -summary
 ```
 
-### 2. Redis container integration tests
+### 2. Redis & Valkey container integration tests
 
-Validates live multi-node Redis + Sentinel behavior (replication, workload ACLs,
-probes, failover, `masterauth`, in-place restarts after `CONFIG REWRITE`, pod
-recreation, and optional Sentinel authentication) using `podman` or `docker`:
+Validates live multi-node Redis/Valkey + Sentinel behavior (replication,
+workload ACLs, probes, failover, `masterauth`, in-place restarts after
+`CONFIG REWRITE`, pod recreation, and optional Sentinel authentication) using
+`podman` or `docker`:
 
 ```bash
 python3 -m unittest tests/redis/test_integration.py -v
+python3 -m unittest tests/valkey/test_integration.py -v
 ```
 
 ### 3. Live Kubernetes end-to-end tests (`kind` + Chainsaw)
@@ -200,11 +214,12 @@ operator CRs):
 # Create an ephemeral kind cluster
 kind create cluster --name manifest-tests
 
-# Run Reloader, Keel, and Redis e2e tests
+# Run Reloader, Keel, Redis, and Valkey e2e tests
 chainsaw test \
   --test-dir tests/e2e/reloader \
   --test-dir tests/e2e/keel \
-  --test-dir tests/e2e/redis
+  --test-dir tests/e2e/redis \
+  --test-dir tests/e2e/valkey
 
 # For OpenSearch, install the OpenSearch Operator first, then run its e2e test
 helm repo add opensearch-operator https://opensearch-project.github.io/opensearch-k8s-operator/

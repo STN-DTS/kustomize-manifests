@@ -1,0 +1,33 @@
+# Valkey Headless Service
+#
+# Headless services (`clusterIP: None`) do not allocate a single cluster IP.
+# They provide DNS records for each backing pod, which is required for
+# StatefulSets when clients need stable pod DNS names (for example,
+# `valkey-0.valkey-headless`). This service supports direct pod addressing
+# and peer discovery by Sentinels.
+#
+# Typical DNS records created by Kubernetes for a StatefulSet named `valkey`:
+# - `valkey-0.valkey-headless.<namespace>.svc.cluster.local` (pod 0)
+# - `valkey-1.valkey-headless.<namespace>.svc.cluster.local` (pod 1)
+# - `valkey-2.valkey-headless.<namespace>.svc.cluster.local` (pod 2)
+# - `valkey-headless.<namespace>.svc.cluster.local` (A records for all pods)
+#
+# Use cases:
+# - Address a specific pod (primary or a particular replica)
+# - Peer discovery within the Valkey deployment
+# - Sentinel discovery and monitoring of individual Valkey pods
+
+apiVersion: v1
+kind: Service
+metadata:
+  name: valkey-headless
+spec:
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/name: valkey
+    app.kubernetes.io/role: server
+  clusterIP: None
+  ports:
+    - name: valkey
+      port: 6379
+      targetPort: valkey

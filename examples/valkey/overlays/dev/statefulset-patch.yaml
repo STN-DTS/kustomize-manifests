@@ -1,0 +1,46 @@
+#
+# DEV STATEFULSET PATCH
+#
+# Configures Valkey for development and basic testing.
+# This patch overrides the base StatefulSet with dev-specific settings:
+#   - 3 replicas: Basic HA setup for development testing
+#   - Minimal resources: suitable for development environments
+#   - 1Gi persistent storage for development datasets
+#
+# Use this overlay to:
+#   - Develop and test Valkey-dependent applications
+#   - Quick prototyping and experimentation
+
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: valkey
+spec:
+  # Keep 3 replicas for basic HA testing in development
+  replicas: 3
+  template:
+    spec:
+      containers:
+        - name: valkey
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 384Mi
+      initContainers:
+        - name: init-valkey
+          env:
+            - name: SENTINEL_HOST
+              value: "valkey-sentinel-dev"
+            - name: VALKEY_HEADLESS_SERVICE
+              value: "valkey-headless-dev"
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 1Gi
