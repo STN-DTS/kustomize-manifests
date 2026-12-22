@@ -651,9 +651,11 @@ class TestValkeyHAIntegration(unittest.TestCase):
             desc=f"valkey-{active_idx} recovered as PRIMARY without Sentinel",
         )
 
-        # 7c. Full-cluster restart after failover (all Valkey + all Sentinel pods recreated with
-        #     persisted /etc/valkey PVC config) -> promoted non-0 primary recovers as PRIMARY and
-        #     demoted valkey-0 stays replica, preserving post-failover writes.
+        # 7c. Sentinel-first full-cluster restart after failover:
+        #     All Valkey pods and all Sentinels are down; Sentinel starts FIRST (falling back to
+        #     static ordinal 0), then all 3 Valkey pods restart with persisted /etc/valkey PVC config.
+        #     Reconciliation with durable roles must prevent promoting stale valkey-0 or demoting
+        #     the promoted primary, preserving post-failover writes.
         self.cluster.wait_until(
             lambda: "connected_slaves:2" in self.cluster.exec_valkey_cli(active_idx, "info", "replication", check=False).stdout,
             timeout=25.0,
@@ -669,29 +671,54 @@ class TestValkeyHAIntegration(unittest.TestCase):
         for v_idx in range(3):
             self.cluster.force_rm(self.cluster.valkey_cname(v_idx))
 
-        # Recreate valkey-0 FIRST (without wiping its PVC config) while all peers and Sentinels are down
+        # Start Sentinel FIRST while all Valkey pods are down -> Sentinel falls back to static valkey-0
+        sent_static_text = self.cluster.run_init_sentinel(0, pod_ip="10.89.10.42", wipe_config=True)
+        self.assertIn(
+            "sentinel monitor mymaster valkey-0.valkey-headless.default.svc.cluster.local 6379 2",
+            sent_static_text,
+            "Sentinel cold-starting before Valkey pods should fall back to static valkey-0",
+        )
+        self.cluster.start_sentinel(0)
+        self.cluster.wait_until(
+            lambda: self.cluster.exec_sentinel_cli(0, "ping", check=False).stdout.strip() == "PONG",
+            desc="sentinel-0 up before Valkey pods in Sentinel-first full-cluster restart",
+        )
+
+        # Recreate valkey-0 FIRST (with Sentinel live and reporting valkey-0!) -> durable replica role must win
         v0_full_restart = self.cluster.run_init_valkey(
-            0, pod_ip="10.89.10.93", sentinel_host="unreachable-sentinel", wipe_config=False
+            0, pod_ip="10.89.10.93", wipe_config=False
         )
         self.assertIn(
             f'replicaof "valkey-{active_idx}.valkey-headless.default.svc.cluster.local" 6379',
             v0_full_restart,
-            f"Demoted valkey-0 must retain replicaof from persisted PVC config on full-cluster restart, got:\n{v0_full_restart}",
+            f"Demoted valkey-0 must retain replicaof from persisted PVC config even when Sentinel reports valkey-0, got:\n{v0_full_restart}",
         )
         self.cluster.start_valkey(0)
 
-        # Recreate promoted non-0 primary (persisted PVC config has no replicaof -> recovers as PRIMARY)
+        # Recreate promoted non-0 primary (Sentinel still reports valkey-0, which is a replica, not role:master)
         v_primary_restart = self.cluster.run_init_valkey(
-            active_idx, pod_ip="10.89.10.92", sentinel_host="unreachable-sentinel", wipe_config=False
+            active_idx, pod_ip="10.89.10.92", wipe_config=False
         )
-        self.assertNotIn("replicaof ", v_primary_restart, "Promoted primary must recover as PRIMARY from persisted PVC config")
+        self.assertNotIn(
+            "replicaof ",
+            v_primary_restart,
+            f"Promoted primary must recover as PRIMARY even when Sentinel reports static valkey-0, got:\n{v_primary_restart}",
+        )
         self.cluster.start_valkey(active_idx)
 
+        # Recreate the other replica (must still follow active_idx, not static valkey-0)
         v_other_restart = self.cluster.run_init_valkey(
-            other_non_zero, pod_ip="10.89.10.91", sentinel_host="unreachable-sentinel", wipe_config=False
+            other_non_zero, pod_ip="10.89.10.91", wipe_config=False
         )
-        self.assertIn("replicaof ", v_other_restart)
+        self.assertIn(
+            f'replicaof "valkey-{active_idx}.valkey-headless.default.svc.cluster.local" 6379',
+            v_other_restart,
+            f"Other replica must keep following valkey-{active_idx} rather than uncorroborated valkey-0, got:\n{v_other_restart}",
+        )
         self.cluster.start_valkey(other_non_zero)
+
+        # Remove the stale-fallback sentinel-0 before step 7d's no-sentinel peer-conflict tests
+        self.cluster.force_rm(self.cluster.sent_cname(0))
 
         self.cluster.wait_until(
             lambda: self.cluster.exec_valkey_cli(active_idx, "get", "idx:full-restart", check=False).stdout.strip() == "persisted",

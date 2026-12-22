@@ -226,19 +226,38 @@ spec:
                 [ "$attempt" -lt 3 ] && sleep 1
               done
 
-              # 3b. Guard against stale Sentinel self-identification: if Sentinel reported this
-              #     pod as primary, verify no other Valkey peer is already an active primary.
+              # 3b. Reconcile Sentinel answers against durable PVC role and live peers:
+              #     - If Sentinel reports self as primary while durable config says this pod was a replica,
+              #       Sentinel likely cold-started from static ordinal-0 fallback; fall back to peer/durable recovery.
+              #     - If Sentinel reports self as primary and durable role does not contradict, still ensure
+              #       no other Valkey peer is already an active primary.
+              #     - If Sentinel reports a different host than this pod's durable role (prior primary or
+              #       replica of another primary), verify the reported host is actually reachable as role:master
+              #       before accepting the role change.
               if [ "$sentinel_answered" = true ] && [ -z "$master_host" ]; then
-                peer_count="${VALKEY_PEER_SCAN_COUNT:-3}"
-                for (( idx=0; idx<peer_count; idx++ )); do
-                  [ "$idx" = "$ordinal" ] && continue
-                  peer_fqdn="${statefulset}-${idx}.${fqdn_domain}"
-                  peer_info=$(VALKEYCLI_AUTH="$VALKEY_PASSWORD" timeout 2s valkey-cli -h "$peer_fqdn" -p 6379 --no-auth-warning info replication 2>/dev/null || true)
-                  if printf '%s\n' "$peer_info" | grep -q '^role:master'; then
-                    echo "Refusing to start ${POD_NAME} as PRIMARY: Sentinel reported self, but peer ${peer_fqdn} is already role:master. Exiting to retry." >&2
-                    exit 1
-                  fi
-                done
+                if [ "$prev_conf_exists" = true ] && [ -n "$prev_replicaof_host" ]; then
+                  echo "Ignoring Sentinel self-report on ${POD_NAME}: persisted config shows prior REPLICA of ${prev_replicaof_host}. Falling back to peer/durable recovery."
+                  sentinel_answered=false
+                else
+                  peer_count="${VALKEY_PEER_SCAN_COUNT:-3}"
+                  for (( idx=0; idx<peer_count; idx++ )); do
+                    [ "$idx" = "$ordinal" ] && continue
+                    peer_fqdn="${statefulset}-${idx}.${fqdn_domain}"
+                    peer_info=$(VALKEYCLI_AUTH="$VALKEY_PASSWORD" timeout 2s valkey-cli -h "$peer_fqdn" -p 6379 --no-auth-warning info replication 2>/dev/null || true)
+                    if printf '%s\n' "$peer_info" | grep -q '^role:master'; then
+                      echo "Refusing to start ${POD_NAME} as PRIMARY: Sentinel reported self, but peer ${peer_fqdn} is already role:master. Exiting to retry." >&2
+                      exit 1
+                    fi
+                  done
+                fi
+              elif [ "$sentinel_answered" = true ] && [ -n "$master_host" ] && [ "$prev_conf_exists" = true ] && [ "$master_host" != "$prev_replicaof_host" ]; then
+                reported_info=$(VALKEYCLI_AUTH="$VALKEY_PASSWORD" timeout 2s valkey-cli -h "$master_host" -p "$master_port" --no-auth-warning info replication 2>/dev/null || true)
+                if ! printf '%s\n' "$reported_info" | grep -q '^role:master'; then
+                  echo "Ignoring uncorroborated Sentinel primary ${master_host}:${master_port} (not reachable as role:master) on ${POD_NAME}. Falling back to peer/durable recovery."
+                  sentinel_answered=false
+                  master_host=""
+                  master_port="6379"
+                fi
               fi
 
               # 4. Fallback when Sentinel is unreachable: scan all Valkey peers and durable prior role,
