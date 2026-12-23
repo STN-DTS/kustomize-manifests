@@ -21,8 +21,6 @@ spec:
       initContainers:
         - name: init-sentinel
           env:
-            - name: SENTINEL_HEADLESS_SERVICE
-              value: "redis-sentinel-headless-dev"
             - name: SENTINEL_PEER_SCAN_COUNT
               value: "1"
       containers:

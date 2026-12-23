@@ -119,10 +119,30 @@ spec:
               ordinal="${POD_NAME##*-}"
               sent_sts="${POD_NAME%-${ordinal}}"
               detected_fqdn=$(hostname -f 2>/dev/null || true)
-              if [[ "$detected_fqdn" == *.* ]]; then
+              name_prefix=""
+              name_suffix=""
+              if [[ "$detected_fqdn" == "${POD_NAME}."* ]]; then
                 sentinel_fqdn="$detected_fqdn"
+                detected_headless="${detected_fqdn#${POD_NAME}.}"
+                detected_headless="${detected_headless%%.*}"
+                if [[ "$detected_headless" == *redis-sentinel-headless* ]]; then
+                  name_prefix="${detected_headless%%redis-sentinel-headless*}"
+                  name_suffix="${detected_headless#*redis-sentinel-headless}"
+                elif [[ "$sent_sts" == *redis-sentinel* ]]; then
+                  name_prefix="${sent_sts%%redis-sentinel*}"
+                  name_suffix="${sent_sts#*redis-sentinel}"
+                fi
               else
-                sentinel_fqdn="${POD_NAME}.${SENTINEL_HEADLESS_SERVICE}.${POD_NAMESPACE}.svc.cluster.local"
+                if [[ "$sent_sts" == *redis-sentinel* ]]; then
+                  name_prefix="${sent_sts%%redis-sentinel*}"
+                  name_suffix="${sent_sts#*redis-sentinel}"
+                fi
+                sentinel_headless_service="${SENTINEL_HEADLESS_SERVICE:-${name_prefix}redis-sentinel-headless${name_suffix}}"
+                if [[ "$detected_fqdn" == *.* ]]; then
+                  sentinel_fqdn="$detected_fqdn"
+                else
+                  sentinel_fqdn="${POD_NAME}.${sentinel_headless_service}.${POD_NAMESPACE}.svc.cluster.local"
+                fi
               fi
               sent_domain="${sentinel_fqdn#${POD_NAME}.}"
               if [[ "$sent_domain" == *.* ]]; then
@@ -147,7 +167,9 @@ spec:
               }
 
               # Parse the configured monitor line so overlays' master name, quorum,
-              # and suffixed Redis headless service are preserved during discovery.
+              # and custom Redis headless service are preserved during discovery.
+              # When the base target (redis-0.redis-headless) is unchanged, apply
+              # the detected namePrefix/nameSuffix automatically.
               master_name="mymaster"
               static_host=""
               static_port="6379"
@@ -155,6 +177,9 @@ spec:
               monitor_line=$(grep -E '^[[:space:]]*sentinel[[:space:]]+monitor[[:space:]]+' /mnt/sentinel-custom.conf | tail -n 1 || true)
               if [ -n "$monitor_line" ]; then
                 read -r _ _ master_name static_host static_port quorum <<< "$monitor_line"
+                if [ "$static_host" = "redis-0.redis-headless" ]; then
+                  static_host="${name_prefix}redis${name_suffix}-0.${name_prefix}redis-headless${name_suffix}"
+                fi
                 static_host=$(expand_short_host "$static_host")
               fi
 
@@ -303,8 +328,9 @@ spec:
                   name: redis-secret
                   key: sentinel-password
                   optional: true
-            - name: SENTINEL_HEADLESS_SERVICE
-              value: "redis-sentinel-headless"
+            # SENTINEL_HEADLESS_SERVICE is auto-derived from the pod's FQDN /
+            # POD_NAME so Kustomize namePrefix and nameSuffix work automatically;
+            # overlays may still set it to override the fallback headless service.
             - name: SENTINEL_PEER_SCAN_COUNT
               value: "3"
             - name: REDIS_PEER_SCAN_COUNT

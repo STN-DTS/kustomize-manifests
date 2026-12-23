@@ -139,18 +139,40 @@ spec:
               validate_no_newlines "REDIS_PASSWORD" "$REDIS_PASSWORD"
               validate_no_newlines "SENTINEL_PASSWORD" "${SENTINEL_PASSWORD:-}"
 
-              # 1. Identify Pod and Stable FQDN
+              # 1. Identify Pod, Prefix/Suffix, and Stable FQDN
               ordinal="${POD_NAME##*-}"
               statefulset="${POD_NAME%-${ordinal}}"
-              pod_short="${POD_NAME}.${REDIS_HEADLESS_SERVICE}"
               detected_fqdn=$(hostname -f 2>/dev/null || true)
-              if [[ "$detected_fqdn" == *.* ]]; then
+              name_prefix=""
+              name_suffix=""
+              if [[ "$detected_fqdn" == "${POD_NAME}."* ]]; then
                 pod_fqdn="$detected_fqdn"
+                detected_headless="${detected_fqdn#${POD_NAME}.}"
+                detected_headless="${detected_headless%%.*}"
+                if [[ "$detected_headless" == *redis-headless* ]]; then
+                  name_prefix="${detected_headless%%redis-headless*}"
+                  name_suffix="${detected_headless#*redis-headless}"
+                elif [[ "$statefulset" == *redis* ]]; then
+                  name_prefix="${statefulset%%redis*}"
+                  name_suffix="${statefulset#*redis}"
+                fi
+                redis_headless_service="${REDIS_HEADLESS_SERVICE:-$detected_headless}"
               else
-                pod_fqdn="${pod_short}.${POD_NAMESPACE}.svc.cluster.local"
+                if [[ "$statefulset" == *redis* ]]; then
+                  name_prefix="${statefulset%%redis*}"
+                  name_suffix="${statefulset#*redis}"
+                fi
+                redis_headless_service="${REDIS_HEADLESS_SERVICE:-${name_prefix}redis-headless${name_suffix}}"
+                if [[ "$detected_fqdn" == *.* ]]; then
+                  pod_fqdn="$detected_fqdn"
+                else
+                  pod_fqdn="${POD_NAME}.${redis_headless_service}.${POD_NAMESPACE}.svc.cluster.local"
+                fi
               fi
+              pod_short="${POD_NAME}.${redis_headless_service}"
               fqdn_domain="${pod_fqdn#${POD_NAME}.}"
               static_master="${statefulset}-0.${fqdn_domain}"
+              sentinel_host="${SENTINEL_HOST:-${name_prefix}redis-sentinel${name_suffix}}"
 
               echo "Pod: $POD_NAME (Ordinal: $ordinal)"
               echo "FQDN: $pod_fqdn (IP: $POD_IP)"
@@ -179,12 +201,12 @@ spec:
               sentinel_answered=false
               master_name="${SENTINEL_MASTER_NAME:-mymaster}"
 
-              echo "Attempting primary discovery via Sentinel ($SENTINEL_HOST:26379)..."
+              echo "Attempting primary discovery via Sentinel ($sentinel_host:26379)..."
               for attempt in 1 2 3; do
                 if [ -n "${SENTINEL_PASSWORD:-}" ]; then
-                  sentinel_info=$(REDISCLI_AUTH="$SENTINEL_PASSWORD" timeout 3s redis-cli -h "$SENTINEL_HOST" -p 26379 --no-auth-warning --raw sentinel get-master-addr-by-name "$master_name" 2>/dev/null || true)
+                  sentinel_info=$(REDISCLI_AUTH="$SENTINEL_PASSWORD" timeout 3s redis-cli -h "$sentinel_host" -p 26379 --no-auth-warning --raw sentinel get-master-addr-by-name "$master_name" 2>/dev/null || true)
                 else
-                  sentinel_info=$(timeout 3s redis-cli -h "$SENTINEL_HOST" -p 26379 --no-auth-warning --raw sentinel get-master-addr-by-name "$master_name" 2>/dev/null || true)
+                  sentinel_info=$(timeout 3s redis-cli -h "$sentinel_host" -p 26379 --no-auth-warning --raw sentinel get-master-addr-by-name "$master_name" 2>/dev/null || true)
                 fi
 
                 reported_host=$(printf '%s\n' "$sentinel_info" | sed -n '1p')
@@ -329,16 +351,15 @@ spec:
                 secretKeyRef:
                   name: redis-secret
                   key: password
-            - name: SENTINEL_HOST
-              value: "redis-sentinel"
+            # SENTINEL_HOST and REDIS_HEADLESS_SERVICE are auto-derived from the
+            # pod's FQDN / POD_NAME so Kustomize namePrefix and nameSuffix work
+            # automatically; overlays may still set them to override discovery.
             - name: SENTINEL_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: redis-secret
                   key: sentinel-password
                   optional: true
-            - name: REDIS_HEADLESS_SERVICE
-              value: "redis-headless"
             - name: REDIS_ACL_DIR
               value: "/etc/redis-acl"
             - name: REDIS_PEER_SCAN_COUNT
