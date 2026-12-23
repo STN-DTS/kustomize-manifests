@@ -54,3 +54,8 @@ resources:
   - ./sentinel-service-headless.yaml # Headless Service used by Sentinels for discovery
   - ./sentinel-service.yaml          # ClusterIP Service for Sentinel clients
   - ./sentinel-statefulset.yaml      # StatefulSet managing Sentinel instances
+
+# Propagate overlay namePrefix/nameSuffix into pod template annotations read
+# by init-redis and init-sentinel via the Downward API.
+configurations:
+  - ./name-reference.yaml

@@ -55,6 +55,10 @@ spec:
       labels:
         app.kubernetes.io/name: redis
         app.kubernetes.io/role: sentinel
+      annotations:
+        redis-headless-service: redis-headless
+        redis-sentinel-headless-service: redis-sentinel-headless
+        redis-statefulset: redis
     spec:
       automountServiceAccountToken: false
 
@@ -118,11 +122,14 @@ spec:
 
               ordinal="${POD_NAME##*-}"
               sent_sts="${POD_NAME%-${ordinal}}"
+              sentinel_headless_service="${SENTINEL_HEADLESS_SERVICE:-${KUSTOMIZE_SENTINEL_HEADLESS_SERVICE:-redis-sentinel-headless}}"
+              redis_statefulset="${KUSTOMIZE_REDIS_STATEFULSET:-redis}"
+              redis_headless_service="${KUSTOMIZE_REDIS_HEADLESS_SERVICE:-redis-headless}"
               detected_fqdn=$(hostname -f 2>/dev/null || true)
               if [[ "$detected_fqdn" == *.* ]]; then
                 sentinel_fqdn="$detected_fqdn"
               else
-                sentinel_fqdn="${POD_NAME}.${SENTINEL_HEADLESS_SERVICE}.${POD_NAMESPACE}.svc.cluster.local"
+                sentinel_fqdn="${POD_NAME}.${sentinel_headless_service}.${POD_NAMESPACE}.svc.cluster.local"
               fi
               sent_domain="${sentinel_fqdn#${POD_NAME}.}"
               if [[ "$sent_domain" == *.* ]]; then
@@ -147,7 +154,9 @@ spec:
               }
 
               # Parse the configured monitor line so overlays' master name, quorum,
-              # and suffixed Redis headless service are preserved during discovery.
+              # and custom Redis headless service are preserved during discovery.
+              # When the base target (redis-0.redis-headless) is unchanged, apply
+              # the Kustomize-transformed StatefulSet and headless Service names.
               master_name="mymaster"
               static_host=""
               static_port="6379"
@@ -155,6 +164,9 @@ spec:
               monitor_line=$(grep -E '^[[:space:]]*sentinel[[:space:]]+monitor[[:space:]]+' /mnt/sentinel-custom.conf | tail -n 1 || true)
               if [ -n "$monitor_line" ]; then
                 read -r _ _ master_name static_host static_port quorum <<< "$monitor_line"
+                if [ "$static_host" = "redis-0.redis-headless" ]; then
+                  static_host="${redis_statefulset}-0.${redis_headless_service}"
+                fi
                 static_host=$(expand_short_host "$static_host")
               fi
 
@@ -303,8 +315,21 @@ spec:
                   name: redis-secret
                   key: sentinel-password
                   optional: true
-            - name: SENTINEL_HEADLESS_SERVICE
-              value: "redis-sentinel-headless"
+            # Transformed resource names injected via Kustomize nameReference +
+            # Downward API so namePrefix/nameSuffix work automatically. Overlays
+            # may still set SENTINEL_HEADLESS_SERVICE to override the fallback.
+            - name: KUSTOMIZE_SENTINEL_HEADLESS_SERVICE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.annotations['redis-sentinel-headless-service']
+            - name: KUSTOMIZE_REDIS_STATEFULSET
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.annotations['redis-statefulset']
+            - name: KUSTOMIZE_REDIS_HEADLESS_SERVICE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.annotations['redis-headless-service']
             - name: SENTINEL_PEER_SCAN_COUNT
               value: "3"
             - name: REDIS_PEER_SCAN_COUNT

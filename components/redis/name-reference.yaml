@@ -1,0 +1,19 @@
+# Propagate Kustomize namePrefix/nameSuffix transformations into pod template
+# annotations so init-redis and init-sentinel receive the exact transformed
+# Service and StatefulSet names via the Kubernetes Downward API.
+nameReference:
+  - kind: Service
+    version: v1
+    fieldSpecs:
+      - kind: StatefulSet
+        path: spec/template/metadata/annotations/redis-sentinel-service
+      - kind: StatefulSet
+        path: spec/template/metadata/annotations/redis-headless-service
+      - kind: StatefulSet
+        path: spec/template/metadata/annotations/redis-sentinel-headless-service
+  - kind: StatefulSet
+    group: apps
+    version: v1
+    fieldSpecs:
+      - kind: StatefulSet
+        path: spec/template/metadata/annotations/redis-statefulset

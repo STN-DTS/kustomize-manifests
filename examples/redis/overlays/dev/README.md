@@ -94,11 +94,13 @@ merges them into the generated `aclfile` (`/etc/redis/users.acl`). Do not
 redefine `user default` in workload ACL files:
 
 - `redis-custom-patch.yaml` changes environment-specific Redis settings.
-- `sentinel-custom-patch.yaml` sets the monitor target and quorum.
-- `statefulset-patch.yaml` sets development resources, storage, and Redis
-  startup-discovery service names.
-- `redis-service-patch.yaml` adjusts the static Service selector for the
-  `-dev` name suffix.
+- `sentinel-custom-patch.yaml` sets the monitor quorum (init-sentinel
+  automatically applies `namePrefix`/`nameSuffix` when the base
+  `redis-0.redis-headless` target is used, or honors any explicit host).
+- `statefulset-patch.yaml` sets development resources and storage (`init-redis`
+  and `init-sentinel` auto-derive prefixed/suffixed discovery service names).
+- `redis-service-patch.yaml` adjusts the deprecated static Service selector for
+  the `-dev` name suffix.
 
 The ConfigMap patch resource names use the unsuffixed base names; Kustomize
 applies `-dev` to the rendered resources.
@@ -122,57 +124,24 @@ From the repository root:
          app.kubernetes.io/instance: staging
 
    resources:
-     - github.com/stn-dts/kustomize-manifests/components/redis?ref=redis-8.12.0.000
+     # Pin to a tagged release >= redis-8.12.2.003 once published
+     - github.com/stn-dts/kustomize-manifests/components/redis?ref=main
 
    patches:
      - path: redis-custom-patch.yaml
      - path: redis-secret-patch.yaml
-     - path: sentinel-custom-patch.yaml
-     - path: sentinel-patch.yaml
-     - path: statefulset-patch.yaml
      - path: redis-service-patch.yaml
    ```
 
-3. Create `redis-custom-patch.yaml` and `sentinel-custom-patch.yaml` from the
-   examples below. For 3 Sentinels, use quorum 2. The base already configures 3
-   Sentinel replicas.
-4. Create `statefulset-patch.yaml` and `sentinel-patch.yaml` to use the
-   suffixed discovery services:
-
-   ```yaml
-   apiVersion: apps/v1
-   kind: StatefulSet
-   metadata:
-     name: redis
-   spec:
-     template:
-       spec:
-         initContainers:
-           - name: init-redis
-             env:
-               - name: SENTINEL_HOST
-                 value: redis-sentinel-staging
-               - name: REDIS_HEADLESS_SERVICE
-                 value: redis-headless-staging
-   ```
-
-   ```yaml
-   apiVersion: apps/v1
-   kind: StatefulSet
-   metadata:
-     name: redis-sentinel
-   spec:
-     template:
-       spec:
-         initContainers:
-           - name: init-sentinel
-             env:
-               - name: SENTINEL_HEADLESS_SERVICE
-                 value: redis-sentinel-headless-staging
-   ```
-
-5. Create `redis-service-patch.yaml` so the static Service selects the
-   suffixed initial primary:
+3. Create `redis-custom-patch.yaml` from the example below. For 3 Sentinels
+   with quorum 2, no `sentinel-custom-patch.yaml`, `statefulset-patch.yaml`, or
+   `sentinel-patch.yaml` is required just for `namePrefix`/`nameSuffix`:
+   `init-redis` and `init-sentinel` automatically derive the prefixed/suffixed
+   discovery services and rewrite the default `redis-0.redis-headless` monitor
+   target at startup.
+4. Create `redis-service-patch.yaml` if you keep the deprecated static Service
+   so it selects the suffixed initial primary (or delete `Service/redis` with
+   `$patch: delete` if all clients use Sentinel):
 
    ```yaml
    apiVersion: v1
@@ -184,10 +153,10 @@ From the repository root:
        statefulset.kubernetes.io/pod-name: redis-staging-0
    ```
 
-6. Supply `redis-secret-patch.yaml` through your secret-management workflow.
+5. Supply `redis-secret-patch.yaml` through your secret-management workflow.
    It must replace the base `redis-secret` password; do not commit plaintext
    credentials. The base contains an all-zero placeholder.
-7. Render the overlay before applying it:
+6. Render the overlay before applying it:
 
    ```bash
    kubectl kustomize examples/redis/overlays/staging/

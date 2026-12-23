@@ -76,6 +76,9 @@ spec:
       labels:
         app.kubernetes.io/name: redis
         app.kubernetes.io/role: server
+      annotations:
+        redis-sentinel-service: redis-sentinel
+        redis-headless-service: redis-headless
     spec:
       automountServiceAccountToken: false
 
@@ -142,7 +145,9 @@ spec:
               # 1. Identify Pod and Stable FQDN
               ordinal="${POD_NAME##*-}"
               statefulset="${POD_NAME%-${ordinal}}"
-              pod_short="${POD_NAME}.${REDIS_HEADLESS_SERVICE}"
+              redis_headless_service="${REDIS_HEADLESS_SERVICE:-${KUSTOMIZE_REDIS_HEADLESS_SERVICE:-redis-headless}}"
+              sentinel_host="${SENTINEL_HOST:-${KUSTOMIZE_SENTINEL_HOST:-redis-sentinel}}"
+              pod_short="${POD_NAME}.${redis_headless_service}"
               detected_fqdn=$(hostname -f 2>/dev/null || true)
               if [[ "$detected_fqdn" == *.* ]]; then
                 pod_fqdn="$detected_fqdn"
@@ -179,12 +184,12 @@ spec:
               sentinel_answered=false
               master_name="${SENTINEL_MASTER_NAME:-mymaster}"
 
-              echo "Attempting primary discovery via Sentinel ($SENTINEL_HOST:26379)..."
+              echo "Attempting primary discovery via Sentinel ($sentinel_host:26379)..."
               for attempt in 1 2 3; do
                 if [ -n "${SENTINEL_PASSWORD:-}" ]; then
-                  sentinel_info=$(REDISCLI_AUTH="$SENTINEL_PASSWORD" timeout 3s redis-cli -h "$SENTINEL_HOST" -p 26379 --no-auth-warning --raw sentinel get-master-addr-by-name "$master_name" 2>/dev/null || true)
+                  sentinel_info=$(REDISCLI_AUTH="$SENTINEL_PASSWORD" timeout 3s redis-cli -h "$sentinel_host" -p 26379 --no-auth-warning --raw sentinel get-master-addr-by-name "$master_name" 2>/dev/null || true)
                 else
-                  sentinel_info=$(timeout 3s redis-cli -h "$SENTINEL_HOST" -p 26379 --no-auth-warning --raw sentinel get-master-addr-by-name "$master_name" 2>/dev/null || true)
+                  sentinel_info=$(timeout 3s redis-cli -h "$sentinel_host" -p 26379 --no-auth-warning --raw sentinel get-master-addr-by-name "$master_name" 2>/dev/null || true)
                 fi
 
                 reported_host=$(printf '%s\n' "$sentinel_info" | sed -n '1p')
@@ -329,16 +334,23 @@ spec:
                 secretKeyRef:
                   name: redis-secret
                   key: password
-            - name: SENTINEL_HOST
-              value: "redis-sentinel"
+            # Transformed service names injected via Kustomize nameReference +
+            # Downward API so namePrefix/nameSuffix work automatically. Overlays
+            # may still set SENTINEL_HOST or REDIS_HEADLESS_SERVICE to override.
+            - name: KUSTOMIZE_SENTINEL_HOST
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.annotations['redis-sentinel-service']
+            - name: KUSTOMIZE_REDIS_HEADLESS_SERVICE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.annotations['redis-headless-service']
             - name: SENTINEL_PASSWORD
               valueFrom:
                 secretKeyRef:
                   name: redis-secret
                   key: sentinel-password
                   optional: true
-            - name: REDIS_HEADLESS_SERVICE
-              value: "redis-headless"
             - name: REDIS_ACL_DIR
               value: "/etc/redis-acl"
             - name: REDIS_PEER_SCAN_COUNT

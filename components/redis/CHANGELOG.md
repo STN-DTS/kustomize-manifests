@@ -7,6 +7,20 @@ Releases follow the repository tagging convention:
 
 ## [Unreleased]
 
+### Added
+- Automatic Kustomize `namePrefix` and `nameSuffix` support via
+  `components/redis/name-reference.yaml` and Downward API annotations:
+  Kustomize now propagates the exact transformed Service and StatefulSet names
+  into `init-redis` and `init-sentinel` (`SENTINEL_HOST`,
+  `REDIS_HEADLESS_SERVICE`, `SENTINEL_HEADLESS_SERVICE`, and the default
+  `sentinel monitor` target `redis-0.redis-headless`), while still honoring
+  explicit env var or monitor host overrides.
+
+### Changed
+- Removed redundant `SENTINEL_HOST`, `REDIS_HEADLESS_SERVICE`, and
+  `SENTINEL_HEADLESS_SERVICE` env defaults from base StatefulSets and
+  `examples/redis/overlays/dev` patches.
+
 ## [redis-8.12.2.002] - 2026-12-22
 
 ### Upgrade Notes

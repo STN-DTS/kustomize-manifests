@@ -28,13 +28,6 @@ spec:
               memory: 128Mi
             limits:
               memory: 384Mi
-      initContainers:
-        - name: init-redis
-          env:
-            - name: SENTINEL_HOST
-              value: "redis-sentinel-dev"
-            - name: REDIS_HEADLESS_SERVICE
-              value: "redis-headless-dev"
   volumeClaimTemplates:
     - metadata:
         name: data
