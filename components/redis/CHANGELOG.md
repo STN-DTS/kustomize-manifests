@@ -7,6 +7,8 @@ Releases follow the repository tagging convention:
 
 ## [Unreleased]
 
+## [redis-8.12.2.003] - 2026-12-23
+
 ### Added
 - Automatic Kustomize `namePrefix` and `nameSuffix` support via
   `components/redis/name-reference.yaml` and Downward API annotations:
@@ -157,7 +159,8 @@ Releases follow the repository tagging convention:
   component (`components/redis/`) and development overlay
   (`examples/redis/overlays/dev/`).
 
-[Unreleased]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.2.002...HEAD
+[Unreleased]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.2.003...HEAD
+[redis-8.12.2.003]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.2.002...redis-8.12.2.003
 [redis-8.12.2.002]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.2.001...redis-8.12.2.002
 [redis-8.12.2.001]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.2.000...redis-8.12.2.001
 [redis-8.12.2.000]: https://github.com/STN-DTS/kustomize-manifests/compare/redis-8.12.0.002...redis-8.12.2.000
