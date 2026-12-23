@@ -76,6 +76,9 @@ spec:
       labels:
         app.kubernetes.io/name: redis
         app.kubernetes.io/role: server
+      annotations:
+        redis-sentinel-service: redis-sentinel
+        redis-headless-service: redis-headless
     spec:
       automountServiceAccountToken: false
 
@@ -139,40 +142,20 @@ spec:
               validate_no_newlines "REDIS_PASSWORD" "$REDIS_PASSWORD"
               validate_no_newlines "SENTINEL_PASSWORD" "${SENTINEL_PASSWORD:-}"
 
-              # 1. Identify Pod, Prefix/Suffix, and Stable FQDN
+              # 1. Identify Pod and Stable FQDN
               ordinal="${POD_NAME##*-}"
               statefulset="${POD_NAME%-${ordinal}}"
-              detected_fqdn=$(hostname -f 2>/dev/null || true)
-              name_prefix=""
-              name_suffix=""
-              if [[ "$detected_fqdn" == "${POD_NAME}."* ]]; then
-                pod_fqdn="$detected_fqdn"
-                detected_headless="${detected_fqdn#${POD_NAME}.}"
-                detected_headless="${detected_headless%%.*}"
-                if [[ "$detected_headless" == *redis-headless* ]]; then
-                  name_prefix="${detected_headless%%redis-headless*}"
-                  name_suffix="${detected_headless#*redis-headless}"
-                elif [[ "$statefulset" == *redis* ]]; then
-                  name_prefix="${statefulset%%redis*}"
-                  name_suffix="${statefulset#*redis}"
-                fi
-                redis_headless_service="${REDIS_HEADLESS_SERVICE:-$detected_headless}"
-              else
-                if [[ "$statefulset" == *redis* ]]; then
-                  name_prefix="${statefulset%%redis*}"
-                  name_suffix="${statefulset#*redis}"
-                fi
-                redis_headless_service="${REDIS_HEADLESS_SERVICE:-${name_prefix}redis-headless${name_suffix}}"
-                if [[ "$detected_fqdn" == *.* ]]; then
-                  pod_fqdn="$detected_fqdn"
-                else
-                  pod_fqdn="${POD_NAME}.${redis_headless_service}.${POD_NAMESPACE}.svc.cluster.local"
-                fi
-              fi
+              redis_headless_service="${REDIS_HEADLESS_SERVICE:-${KUSTOMIZE_REDIS_HEADLESS_SERVICE:-redis-headless}}"
+              sentinel_host="${SENTINEL_HOST:-${KUSTOMIZE_SENTINEL_HOST:-redis-sentinel}}"
               pod_short="${POD_NAME}.${redis_headless_service}"
+              detected_fqdn=$(hostname -f 2>/dev/null || true)
+              if [[ "$detected_fqdn" == *.* ]]; then
+                pod_fqdn="$detected_fqdn"
+              else
+                pod_fqdn="${pod_short}.${POD_NAMESPACE}.svc.cluster.local"
+              fi
               fqdn_domain="${pod_fqdn#${POD_NAME}.}"
               static_master="${statefulset}-0.${fqdn_domain}"
-              sentinel_host="${SENTINEL_HOST:-${name_prefix}redis-sentinel${name_suffix}}"
 
               echo "Pod: $POD_NAME (Ordinal: $ordinal)"
               echo "FQDN: $pod_fqdn (IP: $POD_IP)"
@@ -351,9 +334,17 @@ spec:
                 secretKeyRef:
                   name: redis-secret
                   key: password
-            # SENTINEL_HOST and REDIS_HEADLESS_SERVICE are auto-derived from the
-            # pod's FQDN / POD_NAME so Kustomize namePrefix and nameSuffix work
-            # automatically; overlays may still set them to override discovery.
+            # Transformed service names injected via Kustomize nameReference +
+            # Downward API so namePrefix/nameSuffix work automatically. Overlays
+            # may still set SENTINEL_HOST or REDIS_HEADLESS_SERVICE to override.
+            - name: KUSTOMIZE_SENTINEL_HOST
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.annotations['redis-sentinel-service']
+            - name: KUSTOMIZE_REDIS_HEADLESS_SERVICE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.annotations['redis-headless-service']
             - name: SENTINEL_PASSWORD
               valueFrom:
                 secretKeyRef:

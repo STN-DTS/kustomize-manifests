@@ -355,6 +355,8 @@ class TestRedisPrefixSuffixSupport(unittest.TestCase):
             ("mdlth-", ""),
             ("", "-shared-sys2-s2"),
             ("app-", "-dev"),
+            ("redis-", ""),
+            ("redis-", "-redis-headless"),
         ]
         for prefix, suffix in cases:
             with self.subTest(prefix=prefix, suffix=suffix):
@@ -367,6 +369,15 @@ class TestRedisPrefixSuffixSupport(unittest.TestCase):
                 find_doc(docs, "Service", f"{prefix}redis-sentinel{suffix}")
                 find_doc(docs, "Service", f"{prefix}redis-sentinel-headless{suffix}")
 
+                redis_ann = redis_sts["spec"]["template"]["metadata"]["annotations"]
+                self.assertEqual(redis_ann["redis-sentinel-service"], f"{prefix}redis-sentinel{suffix}")
+                self.assertEqual(redis_ann["redis-headless-service"], f"{prefix}redis-headless{suffix}")
+
+                sent_ann = sent_sts["spec"]["template"]["metadata"]["annotations"]
+                self.assertEqual(sent_ann["redis-headless-service"], f"{prefix}redis-headless{suffix}")
+                self.assertEqual(sent_ann["redis-sentinel-headless-service"], f"{prefix}redis-sentinel-headless{suffix}")
+                self.assertEqual(sent_ann["redis-statefulset"], f"{prefix}redis{suffix}")
+
     def test_init_scripts_derive_prefix_and_suffix(self) -> None:
         cases = [
             ("", "", True),
@@ -374,6 +385,9 @@ class TestRedisPrefixSuffixSupport(unittest.TestCase):
             ("", "-shared-sys2-s2", True),
             ("app-", "-dev", True),
             ("app-", "-dev", False),  # non-FQDN hostname fallback
+            ("redis-", "", False),  # repeated 'redis' token with short hostname
+            ("redis-", "-redis-headless", True),  # repeated tokens in both prefix and suffix
+            ("redis-", "-redis-headless", False),
         ]
         for prefix, suffix, fqdn_hostname in cases:
             with self.subTest(prefix=prefix, suffix=suffix, fqdn_hostname=fqdn_hostname):
@@ -386,6 +400,9 @@ class TestRedisPrefixSuffixSupport(unittest.TestCase):
                 sent_cm = find_configmap_by_prefix(docs, f"{prefix}sentinel-config{suffix}-")
                 sent_custom_cm = find_configmap_by_prefix(docs, f"{prefix}sentinel-custom-config{suffix}-")
 
+                redis_ann = redis_sts["spec"]["template"]["metadata"]["annotations"]
+                sent_ann = sent_sts["spec"]["template"]["metadata"]["annotations"]
+
                 ns = "secure-client-hub"
                 expected_redis_headless = f"{prefix}redis-headless{suffix}"
                 expected_sent_svc = f"{prefix}redis-sentinel{suffix}"
@@ -394,7 +411,7 @@ class TestRedisPrefixSuffixSupport(unittest.TestCase):
                 expected_redis_1_fqdn = f"{prefix}redis{suffix}-1.{expected_redis_headless}.{ns}.svc.cluster.local"
                 expected_sent_0_fqdn = f"{prefix}redis-sentinel{suffix}-0.{expected_sent_headless}.{ns}.svc.cluster.local"
 
-                # Test init-redis on ordinal 1 (replica)
+                # Test init-redis on ordinal 1 (replica), injecting Downward API annotations
                 init_redis_script = redis_sts["spec"]["template"]["spec"]["initContainers"][0]["command"][2]
                 redis_pod = f"{prefix}redis{suffix}-1"
                 etc_dir, _, _, cli_calls = self._run_init_script(
@@ -404,6 +421,8 @@ class TestRedisPrefixSuffixSupport(unittest.TestCase):
                         "POD_NAMESPACE": ns,
                         "POD_IP": "10.0.0.11",
                         "REDIS_PASSWORD": "test-password",
+                        "KUSTOMIZE_SENTINEL_HOST": redis_ann["redis-sentinel-service"],
+                        "KUSTOMIZE_REDIS_HEADLESS_SERVICE": redis_ann["redis-headless-service"],
                         "REDIS_PEER_SCAN_COUNT": "3",
                     },
                     hostname_fqdn=expected_redis_1_fqdn if fqdn_hostname else redis_pod,
@@ -427,6 +446,9 @@ class TestRedisPrefixSuffixSupport(unittest.TestCase):
                         "POD_NAMESPACE": ns,
                         "POD_IP": "10.0.0.20",
                         "REDIS_PASSWORD": "test-password",
+                        "KUSTOMIZE_SENTINEL_HEADLESS_SERVICE": sent_ann["redis-sentinel-headless-service"],
+                        "KUSTOMIZE_REDIS_STATEFULSET": sent_ann["redis-statefulset"],
+                        "KUSTOMIZE_REDIS_HEADLESS_SERVICE": sent_ann["redis-headless-service"],
                         "SENTINEL_PEER_SCAN_COUNT": "3",
                         "REDIS_PEER_SCAN_COUNT": "3",
                     },
@@ -450,6 +472,8 @@ class TestRedisPrefixSuffixSupport(unittest.TestCase):
         sent_cm = find_configmap_by_prefix(docs, "sentinel-config-shared-sys2-s2-")
 
         ns = "secure-client-hub"
+        redis_ann = redis_sts["spec"]["template"]["metadata"]["annotations"]
+        sent_ann = sent_sts["spec"]["template"]["metadata"]["annotations"]
         init_redis_script = redis_sts["spec"]["template"]["spec"]["initContainers"][0]["command"][2]
         _, _, _, cli_calls = self._run_init_script(
             init_redis_script,
@@ -458,6 +482,8 @@ class TestRedisPrefixSuffixSupport(unittest.TestCase):
                 "POD_NAMESPACE": ns,
                 "POD_IP": "10.0.0.10",
                 "REDIS_PASSWORD": "test-password",
+                "KUSTOMIZE_SENTINEL_HOST": redis_ann["redis-sentinel-service"],
+                "KUSTOMIZE_REDIS_HEADLESS_SERVICE": redis_ann["redis-headless-service"],
                 "SENTINEL_HOST": "custom-sentinel-svc",
                 "SENTINEL_MASTER_NAME": "custom-master",
                 "REDIS_PEER_SCAN_COUNT": "1",
@@ -478,6 +504,9 @@ class TestRedisPrefixSuffixSupport(unittest.TestCase):
                 "POD_NAMESPACE": ns,
                 "POD_IP": "10.0.0.20",
                 "REDIS_PASSWORD": "test-password",
+                "KUSTOMIZE_SENTINEL_HEADLESS_SERVICE": sent_ann["redis-sentinel-headless-service"],
+                "KUSTOMIZE_REDIS_STATEFULSET": sent_ann["redis-statefulset"],
+                "KUSTOMIZE_REDIS_HEADLESS_SERVICE": sent_ann["redis-headless-service"],
                 "SENTINEL_PEER_SCAN_COUNT": "1",
                 "REDIS_PEER_SCAN_COUNT": "1",
             },

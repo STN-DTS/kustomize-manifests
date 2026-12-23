@@ -8,12 +8,13 @@ Releases follow the repository tagging convention:
 ## [Unreleased]
 
 ### Added
-- Automatic Kustomize `namePrefix` and `nameSuffix` support in `init-redis` and
-  `init-sentinel`: discovery service names (`SENTINEL_HOST`,
-  `REDIS_HEADLESS_SERVICE`, `SENTINEL_HEADLESS_SERVICE`) and the default
-  `sentinel monitor` target (`redis-0.redis-headless`) are now derived from the
-  pod's FQDN / `POD_NAME` at startup while still honoring explicit env var or
-  monitor host overrides.
+- Automatic Kustomize `namePrefix` and `nameSuffix` support via
+  `components/redis/name-reference.yaml` and Downward API annotations:
+  Kustomize now propagates the exact transformed Service and StatefulSet names
+  into `init-redis` and `init-sentinel` (`SENTINEL_HOST`,
+  `REDIS_HEADLESS_SERVICE`, `SENTINEL_HEADLESS_SERVICE`, and the default
+  `sentinel monitor` target `redis-0.redis-headless`), while still honoring
+  explicit env var or monitor host overrides.
 
 ### Changed
 - Removed redundant `SENTINEL_HOST`, `REDIS_HEADLESS_SERVICE`, and

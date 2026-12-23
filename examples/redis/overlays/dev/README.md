@@ -124,7 +124,8 @@ From the repository root:
          app.kubernetes.io/instance: staging
 
    resources:
-     - github.com/stn-dts/kustomize-manifests/components/redis?ref=redis-8.12.0.000
+     # Pin to a tagged release >= redis-8.12.2.003 once published
+     - github.com/stn-dts/kustomize-manifests/components/redis?ref=main
 
    patches:
      - path: redis-custom-patch.yaml
